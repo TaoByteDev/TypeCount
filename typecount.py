@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-打字统计 TypeCount  v1.1
+打字统计 TypeCount  v1.1.1
 ----------------
 后台静默监听全局按键（中文、英文、数字、符号、表情面板全都算），
 每 5 秒把增量落盘，每晚 22:00 弹出「今天打了多少」。
@@ -15,6 +15,7 @@
 import ctypes
 import ctypes.wintypes as wt
 import datetime as dt
+import gc
 import hashlib
 import json
 import os
@@ -23,7 +24,7 @@ import threading
 import time
 import traceback
 
-VERSION = "1.1"
+VERSION = "1.1.1"
 
 REPORT_HOUR = int(os.environ.get("TYPECOUNT_REPORT_HOUR", "22"))
 FLUSH_SEC = 5.0
@@ -523,14 +524,59 @@ def render_report(store, date_key=None, on_ready=None):
     except Exception:
         pass
 
+    # 窗口内部的任何异常都收进 failure，退出时统一抛回调度线程。
+    # 之前只 log 不上抛，show_report_async 看不到失败，300 秒冷却就不会触发。
+    # 只留一句话不留异常对象：异常带着整条栈，栈里的 root 会形成引用环，
+    # 最后在主线程被 gc 回收，触发 Tcl_AsyncDelete 直接 abort（实测必崩）。
+    failure = []
+
+    def _fail(exc=None):
+        if exc is not None:
+            msg = "%s: %s" % (type(exc).__name__, exc)
+            failure.append(msg)
+            log_error("report window failed: " + msg)
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+    # Tk 回调（按钮、after 定时）里抛的异常不会自己冒出来，走这个钩子收
+    root.report_callback_exception = lambda etype, evalue, tb: _fail(evalue)
+
     # 窗口真正立起来了才回调，调用方拿这个信号去落"今天已弹过"的标记
     if on_ready:
         try:
             root.update()
             on_ready()
-        except Exception:
-            log_error()
-    root.mainloop()
+        except Exception as e:
+            _fail(e)
+
+    if not failure:
+        try:
+            root.mainloop()
+        except Exception as e:
+            _fail(e)
+
+    # 收尾必须在本线程做完：Tk 解释器在哪条线程建的就该在哪条线程销毁，
+    # 留到主线程 gc 会触发 Tcl_AsyncDelete 直接把进程 abort（实测三次三次崩）。
+    try:
+        root.destroy()
+    except Exception:
+        pass
+    try:
+        root.unbind("<Escape>")
+        root.report_callback_exception = _noop_callback
+    except Exception:
+        pass
+    del root
+    gc.collect()
+
+    if failure:
+        raise RuntimeError("report window failed: " + failure[0])
+
+
+def _noop_callback(*args):
+    pass
 
 
 REPORT_BUSY = [False]      # 窗口正在显示中，别叠第二个
@@ -543,12 +589,20 @@ def _mark_shown(store, date_key):
         store.save()
 
 
+def _unmark_shown(store, date_key):
+    """标记过之后又崩了，把标记撤回，别让今天从此不再弹。"""
+    with store.lock:
+        store.day(date_key)["report_shown"] = False
+        store.save()
+
+
 def show_report_async(store, date_key=None, mark_on_ready=True):
     """起一个线程显示统计窗口。
 
     成功显示 → 回调里把 report_shown 落成 True；
-    中途抛异常 → 什么都不标记，记日志并冷却 5 分钟后再试，
-                 避免"标记了但其实没弹出来，当天就再也不弹"。
+    中途抛异常（含窗口内部异常，render_report 会一路抛上来）
+    → 撤回标记、记日志、冷却 5 分钟后再试，
+      避免"标记了但其实没弹出来，当天就再也不弹"。
     """
     if REPORT_BUSY[0]:
         return False
@@ -556,12 +610,19 @@ def show_report_async(store, date_key=None, mark_on_ready=True):
     dk = date_key or today_key()
 
     def run():
+        marked = [False]
+
+        def ready():
+            _mark_shown(store, dk)
+            marked[0] = True
+
         try:
-            ready = (lambda: _mark_shown(store, dk)) if mark_on_ready else None
-            render_report(store, dk, on_ready=ready)
+            render_report(store, dk, on_ready=ready if mark_on_ready else None)
         except Exception:
-            log_error()
+            log_error("report failed, retry in 300s")
             REPORT_RETRY_AT[0] = time.monotonic() + 300.0
+            if marked[0]:
+                _unmark_shown(store, dk)
         finally:
             REPORT_BUSY[0] = False
 

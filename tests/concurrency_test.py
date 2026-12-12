@@ -8,6 +8,8 @@
  2 naive-injected : v1.0 的取值写法，在"读完未清零"的缝隙注入一次线程切换，稳定复现丢数
  3 locked-slow    : v1.1 的写法，临界区人为拖慢 0.5ms，压力最大化，验证零丢失
  4 report-retry   : 报告渲染失败不落标记、冷却后可重试，成功才落标记
+ 5 internal-except: 真实 render_report + 真实 Tk，窗口内部回调异常能否传回调度线程
+ 6 mark-then-crash: 标记已落、窗口随后崩，标记是否能撤回
 """
 import os
 import shutil
@@ -142,6 +144,98 @@ def test_report_retry():
     return shown_after_fail, cooldown, busy_after_fail, shown_after_ok
 
 
+def _wait_idle(timeout=20.0):
+    deadline = time.time() + timeout
+    while tc.REPORT_BUSY[0] and time.time() < deadline:
+        time.sleep(0.05)
+    return not tc.REPORT_BUSY[0]
+
+
+def _fresh_store(shown=False):
+    store = tc.Store()
+    with store.lock:
+        store.day()["keys"] = 100
+        store.day()["report_shown"] = shown
+        store.save()
+    tc.REPORT_BUSY[0] = False
+    tc.REPORT_RETRY_AT[0] = 0.0
+    return store
+
+
+def test_internal_exception():
+    """真实 render_report + 真实 Tk 窗口，让窗口内部回调抛异常。
+
+    GPT 复审第 2 点：异常被 render_report 内部吃掉时，调度线程看不到失败，
+    300 秒冷却就不会触发。这里验证异常一路抛回 show_report_async。
+    """
+    store = _fresh_store()
+    real_mark = tc._mark_shown
+
+    def boom(store_, date_key):
+        raise RuntimeError("simulated internal failure")
+
+    tc._mark_shown = boom
+    try:
+        started = tc.show_report_async(store, mark_on_ready=True)
+        _wait_idle()
+    finally:
+        tc._mark_shown = real_mark
+
+    shown = store.day()["report_shown"]
+    cooldown = tc.REPORT_RETRY_AT[0] - time.monotonic()
+    return started, shown, cooldown, tc.REPORT_BUSY[0]
+
+
+def test_mark_then_crash():
+    """标记已落、窗口随后崩：标记必须撤回，当天还能再弹。"""
+    import tkinter
+    store = _fresh_store()
+    orig = tkinter.Misc.mainloop
+
+    def crash(self, n=0):
+        raise RuntimeError("simulated mainloop crash")
+
+    tkinter.Misc.mainloop = crash
+    try:
+        tc.show_report_async(store, mark_on_ready=True)
+        _wait_idle()
+    finally:
+        tkinter.Misc.mainloop = orig
+
+    return store.day()["report_shown"], tc.REPORT_RETRY_AT[0] - time.monotonic()
+
+
+def test_hidden_window_ok():
+    """真实窗口但建好就隐藏（不抢焦点），300ms 后自动关。
+
+    覆盖成功路径：标记要落、busy 要复位，进程退出不能崩。
+    """
+    import tkinter
+    store = _fresh_store()
+    orig_tk = tkinter.Tk
+    orig_loop = tkinter.Misc.mainloop
+
+    class HiddenTk(orig_tk):
+        def __init__(self, *a, **k):
+            orig_tk.__init__(self, *a, **k)
+            self.withdraw()
+
+    def brief_loop(self, n=0):
+        self.after(300, self.destroy)
+        return orig_loop(self, n)
+
+    tkinter.Tk = HiddenTk
+    tkinter.Misc.mainloop = brief_loop
+    try:
+        tc.show_report_async(store, mark_on_ready=True)
+        _wait_idle()
+    finally:
+        tkinter.Tk = orig_tk
+        tkinter.Misc.mainloop = orig_loop
+
+    return store.day()["report_shown"], tc.REPORT_BUSY[0]
+
+
 def main():
     n1, rounds1 = 40000, 5
     lost = sum(n1 - run_naive(n1, False) for _ in range(rounds1))
@@ -163,7 +257,22 @@ def main():
           % (f1, cooldown, busy))
     print("[5] report-retry   : report_shown=%s (want True)" % f2)
 
-    ok_all = (lost2 > 0 and got3 == n3 and f1 is False and f2 is True)
+    started, shown3, cd3, busy3 = test_internal_exception()
+    print("[6] internal-except: started=%s report_shown=%s (want False) "
+          "cooldown=%.0fs (want ~300) busy=%s"
+          % (started, shown3, cd3, busy3))
+    shown4, cd4 = test_mark_then_crash()
+    print("[7] mark-then-crash: report_shown=%s (want False) cooldown=%.0fs (want ~300)"
+          % (shown4, cd4))
+    shown5, busy5 = test_hidden_window_ok()
+    print("[8] real-window-ok : report_shown=%s (want True) busy=%s (want False)"
+          % (shown5, busy5))
+
+    ok_all = (lost2 > 0 and got3 == n3 and f1 is False and f2 is True
+              and started is True and shown3 is False and 250 < cd3 < 320
+              and busy3 is False
+              and shown4 is False and 250 < cd4 < 320
+              and shown5 is True and busy5 is False)
     print("RESULT:", "ALL EXPECTED" if ok_all else "CHECK FAILED")
     return 0 if ok_all else 1
 
