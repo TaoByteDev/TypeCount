@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-打字统计 TypeCount  v1.2.0
+打字统计 TypeCount  v1.2.1
 ----------------
 后台静默监听全局按键（中文、英文、数字、符号、表情面板全都算），
 每 5 秒把增量落盘，每晚 22:00 弹出「今天打了多少」。
@@ -23,7 +23,7 @@ import threading
 import time
 import traceback
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 REPORT_HOUR = int(os.environ.get("TYPECOUNT_REPORT_HOUR", "22"))
 FLUSH_SEC = 5.0
@@ -396,11 +396,13 @@ def render_report(store, date_key=None, on_ready=None):
         line, accent, hot = "#e7ebf2", "#2f6bff", "#ff8a1f"
         ghost, track = "#f1f4f9", "#eef1f6"
         green, orange = "#0f9d58", "#d9480f"
+        accent_hi = "#245ce0"       # 主按钮悬停色
     else:
         bg, card, ink, sub = "#0d0f14", "#171a21", "#f3f5f9", "#8d93a1"
         line, accent, hot = "#252a34", "#4d84ff", "#ff9a3c"
         ghost, track = "#1e232d", "#232936"
         green, orange = "#3ddc84", "#ff8a5c"
+        accent_hi = "#3f74e0"       # 主按钮悬停色
 
     root = tk.Tk()
     root.title("打字统计")
@@ -557,16 +559,18 @@ def render_report(store, date_key=None, on_ready=None):
     H = note_y + 14
 
     def pill(x_from, w, fill, fg, text, tag, outline=""):
+        # 形状和文字挂同一个动作标签：点在字上也算点按钮，悬停在字上也有反馈。
+        # 只绑多边形的话，鼠标正对着字形那一小块是没反应的（v1.2.0 的问题）。
+        action = "btn_" + tag
+        bg_tag = action + "_bg"
         r = rrect(x_from, by0, x_from + w, by1, 18, fill=fill, outline=outline)
-        cv.itemconfigure(r, tags=(tag,))
-        return cv.create_text(x_from + w / 2.0, by0 + 18, text=text, fill=fg,
-                              font=(FONT, 10), tags=("txt_" + tag,))
+        cv.itemconfigure(r, tags=(action, bg_tag, "hand"))
+        t = cv.create_text(x_from + w / 2.0, by0 + 18, text=text, fill=fg,
+                           font=(FONT, 10), tags=(action, "hand"))
+        return t
 
     pill(24, 150, accent, "#ffffff", "知道了", "ok")
-    cv.tag_bind("ok", "<Button-1>", lambda e: root.destroy())
-
     copy_label = pill(186, 150, card, ink, "复制文字版", "copy", outline=line)
-    cv.tag_bind("copy", "<Button-1>", lambda e: do_copy())
 
     def do_copy():
         txt = ("%s 打字统计\n一共 %d 次按键，删除 %d 次\n最忙时段 %s\n动着的时间 %s\n"
@@ -577,21 +581,27 @@ def render_report(store, date_key=None, on_ready=None):
         cv.itemconfigure(copy_label, text="已复制")
         root.after(1200, lambda: cv.itemconfigure(copy_label, text="复制文字版"))
 
+    # 关窗必须挪到事件派发之后：在画布 item 绑定里直接 destroy 顶层窗口，
+    # Tcl 会在自己派发栈里踩已释放的画布结构，进程直接 panic
+    # （alloc: invalid block，退出码 0xC0000003，实机两次两次复现）。
+    cv.tag_bind("btn_ok", "<Button-1>", lambda e: root.after_idle(root.destroy))
+    cv.tag_bind("btn_copy", "<Button-1>", lambda e: do_copy())
+    cv.tag_bind("hand", "<Enter>", lambda e: cv.configure(cursor="hand2"))
+    cv.tag_bind("hand", "<Leave>", lambda e: cv.configure(cursor=""))
+
     cv.create_text(W / 2.0, note_y, anchor="center",
                    text="含中英文、数字、标点、表情面板的全部按键",
                    fill=sub, font=(FONT, 8))
 
-    # 鼠标移到按钮上有反馈，纯视觉
-    def hover(fill_in, fill_out):
-        cv.tag_bind("copy", "<Enter>", lambda e: cv.itemconfigure("copy", fill=fill_in))
-        cv.tag_bind("copy", "<Leave>", lambda e: cv.itemconfigure("copy", fill=fill_out))
-
-    hover(line, ghost)
+    # 鼠标移到按钮上有反馈，纯视觉；绑在动作标签上，所以移到字上一样会亮
+    for action, base, hov in (("btn_ok", accent, accent_hi), ("btn_copy", card, ghost)):
+        cv.tag_bind(action, "<Enter>",
+                    lambda e, t=action + "_bg", c=hov: cv.itemconfigure(t, fill=c))
+        cv.tag_bind(action, "<Leave>",
+                    lambda e, t=action + "_bg", c=base: cv.itemconfigure(t, fill=c))
 
     cv.configure(height=H)
     root.geometry("%dx%d+%d+%d" % (W, H, (sw - W) // 2, max(30, (sh - H) // 2 - 30)))
-
-    root.bind("<Escape>", lambda e: root.destroy())
 
     root.bind("<Escape>", lambda e: root.destroy())
     try:
