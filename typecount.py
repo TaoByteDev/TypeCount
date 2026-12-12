@@ -1,0 +1,718 @@
+# -*- coding: utf-8 -*-
+"""
+打字统计 TypeCount  v1.1
+----------------
+后台静默监听全局按键（中文、英文、数字、符号、表情面板全都算），
+每 5 秒把增量落盘，每晚 22:00 弹出「今天打了多少」。
+
+用法：
+    pythonw typecount.py            后台常驻
+    pythonw typecount.py --report   立刻看今天统计
+    python typecount.py --stats     终端打印今天数字（调试用）
+    python typecount.py --install   安装开机自启
+    python typecount.py --version   看版本
+"""
+import ctypes
+import ctypes.wintypes as wt
+import datetime as dt
+import hashlib
+import json
+import os
+import sys
+import threading
+import time
+import traceback
+
+VERSION = "1.1"
+
+REPORT_HOUR = int(os.environ.get("TYPECOUNT_REPORT_HOUR", "22"))
+FLUSH_SEC = 5.0
+CHECK_SEC = 10.0
+KEEP_DAYS = 400
+TOPN = 4
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+WH_KEYBOARD_LL = 13
+WM_KEYDOWN = 0x0100
+WM_SYSKEYDOWN = 0x0104
+VK_BACK = 0x08
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+LRESULT = ctypes.c_ssize_t
+HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wt.WPARAM, wt.LPARAM)
+
+user32.CallNextHookEx.restype = LRESULT
+user32.CallNextHookEx.argtypes = [ctypes.c_void_p, ctypes.c_int, wt.WPARAM, wt.LPARAM]
+user32.SetWindowsHookExW.restype = ctypes.c_void_p
+user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, ctypes.c_void_p, wt.DWORD]
+user32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
+user32.GetForegroundWindow.restype = wt.HWND
+user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+user32.GetMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT]
+
+# 64 位下必须显式声明句柄返回值，否则默认 int 会把指针截断
+kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+kernel32.CreateMutexW.restype = ctypes.c_void_p
+kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.LPCWSTR]
+kernel32.OpenProcess.restype = ctypes.c_void_p
+kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+kernel32.QueryFullProcessImageNameW.argtypes = [ctypes.c_void_p, wt.DWORD,
+                                                wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+
+class KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [("vkCode", wt.DWORD),
+                ("scanCode", wt.DWORD),
+                ("flags", wt.DWORD),
+                ("time", wt.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t)]
+
+
+# ---------------------------------------------------------------- 存储
+
+def data_dir():
+    d = os.environ.get("TYPECOUNT_DIR")
+    if not d:
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        d = os.path.join(base, "TypeCount")
+    return d
+
+
+DATA_DIR = data_dir()
+DATA_FILE = os.path.join(DATA_DIR, "stats.json")
+LOG_FILE = os.path.join(DATA_DIR, "error.log")
+PID_FILE = os.path.join(DATA_DIR, "daemon.pid")
+
+
+def _write_pid():
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(PID_FILE, "w", encoding="ascii") as f:
+            f.write(str(os.getpid()))
+    except Exception:
+        log_error()
+
+
+def _remove_pid():
+    """只删自己写的那个 pid 文件，避免把别人的记录抹掉。"""
+    try:
+        if os.path.exists(PID_FILE):
+            with open(PID_FILE, "r", encoding="ascii") as f:
+                mine = f.read().strip() == str(os.getpid())
+            if mine:
+                os.remove(PID_FILE)
+    except Exception:
+        pass
+
+
+def new_day():
+    return {"keys": 0, "backspace": 0, "hourly": [0] * 24,
+            "apps": {}, "active_seconds": 0.0,
+            "report_shown": False, "first_ts": None}
+
+
+def today_key():
+    return dt.date.today().isoformat()
+
+
+class Store:
+    def __init__(self):
+        # RLock：save() 会在已持锁的临界区里被调用（flush / 标记报告已弹）
+        self.lock = threading.RLock()
+        self.data = {"days": {}}
+        self.load()
+
+    def load(self):
+        try:
+            with open(DATA_FILE, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict) and isinstance(d.get("days"), dict):
+                self.data = d
+        except Exception:
+            pass
+
+    def day(self, key=None):
+        key = key or today_key()
+        d = self.data["days"].setdefault(key, new_day())
+        base = new_day()
+        for k, v in base.items():
+            d.setdefault(k, list(v) if isinstance(v, list) else
+                         dict(v) if isinstance(v, dict) else v)
+        return d
+
+    def save(self):
+        with self.lock:
+            try:
+                days = self.data["days"]
+                if len(days) > KEEP_DAYS:
+                    for k in sorted(days)[:-KEEP_DAYS]:
+                        days.pop(k, None)
+                os.makedirs(DATA_DIR, exist_ok=True)
+                tmp = DATA_FILE + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(self.data, f, ensure_ascii=False, separators=(",", ":"))
+                os.replace(tmp, DATA_FILE)
+            except Exception:
+                log_error()
+
+
+def log_error(msg=None):
+    """写错误日志。
+
+    v1.0 有个坑：在没有活跃异常的情况下 traceback.format_exc() 只返回
+    "NoneType: None"，等于什么都没记。现在支持直接传一句话说明。
+    """
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        text = msg if msg else traceback.format_exc()
+        if not text or text.strip() == "NoneType: None":
+            text = "未知错误（无异常栈可打印）"
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write("[%s] %s\n" % (dt.datetime.now().isoformat(), text.rstrip()))
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- 计数器
+
+# 钩子线程只做自增，主线程每 5 秒把增量搬走。
+# 两边必须用同一把锁：否则"读完再清零"之间溜进来的按键会被清零吃掉。
+PEND = {"keys": 0, "backspace": 0, "hourly": [0] * 24,
+        "apps": {}, "last_ts": 0.0, "touched": False}
+PEND_LOCK = threading.Lock()
+
+_hour_cache = [0, 0.0]
+
+
+def cur_hour():
+    t = time.monotonic()
+    if t >= _hour_cache[1]:
+        _hour_cache[0] = time.localtime().tm_hour
+        _hour_cache[1] = t + 10.0
+    return _hour_cache[0]
+
+
+_fg = [None, None]          # [hwnd, label] 前台窗口缓存
+_app_cache = {}
+
+
+def app_label(exe):
+    if not exe:
+        return None
+    return APP_ALIAS.get(exe, exe[:-4] if exe.lower().endswith(".exe") else exe)
+
+
+def _resolve_app(hwnd):
+    if not hwnd:
+        return None
+    if hwnd in _app_cache:
+        return _app_cache[hwnd]
+    label = None
+    try:
+        pid = wt.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value and pid.value != os.getpid():
+            h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+            if h:
+                try:
+                    buf = ctypes.create_unicode_buffer(512)
+                    size = wt.DWORD(512)
+                    if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                        label = app_label(os.path.basename(buf.value))
+                finally:
+                    kernel32.CloseHandle(h)
+    except Exception:
+        label = None
+    if len(_app_cache) > 200:
+        _app_cache.clear()
+    _app_cache[hwnd] = label
+    return label
+
+
+def on_key(vk):
+    """钩子回调里跑的函数：只做整数运算和一次取窗口，绝不碰磁盘。
+
+    耗时的那部分（解析前台进程名）放在锁外面，锁里只剩几条整数自增，
+    持锁时间以纳秒计，不会卡住打字，也不会让落盘线程等太久。
+    """
+    lbl = None
+    try:
+        hw = user32.GetForegroundWindow()
+        if hw != _fg[0]:
+            _fg[0] = hw
+            _fg[1] = _resolve_app(hw)
+        lbl = _fg[1]
+    except Exception:
+        lbl = None
+    h = cur_hour()
+    ts = time.time()
+    with PEND_LOCK:
+        PEND["keys"] += 1
+        PEND["hourly"][h] += 1
+        PEND["last_ts"] = ts
+        if vk == VK_BACK:
+            PEND["backspace"] += 1
+        if lbl:
+            PEND["apps"][lbl] = PEND["apps"].get(lbl, 0) + 1
+        PEND["touched"] = True
+
+
+HOOK_REF = [None]
+HOOK_HANDLE = [None]
+HOOK_ERR = [0]
+
+
+def _hook_proc(nCode, wParam, lParam):
+    try:
+        if nCode == 0 and (wParam == WM_KEYDOWN or wParam == WM_SYSKEYDOWN):
+            kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+            on_key(int(kb.vkCode))
+    except Exception:
+        pass
+    return user32.CallNextHookEx(None, nCode, wParam, lParam)
+
+
+APP_ALIAS = {
+    "chrome.exe": "Chrome",
+    "msedge.exe": "Edge",
+    "firefox.exe": "Firefox",
+    "Code.exe": "VS Code",
+    "notepad.exe": "记事本",
+    "WeChat.exe": "微信",
+    "QQ.exe": "QQ",
+    "explorer.exe": "资源管理器",
+    "WindowsTerminal.exe": "终端",
+    "powershell.exe": "PowerShell",
+    "pwsh.exe": "PowerShell",
+    "WINWORD.EXE": "Word",
+    "EXCEL.EXE": "Excel",
+    "wps.exe": "WPS",
+    "Minecraft.Windows.exe": "我的世界",
+    "java.exe": "我的世界",
+}
+
+
+def flush_once(store):
+    """把内存里的增量写盘，返回 (本次按键数, 最后一个按键的时间)。
+
+    "读数值 + 清零"必须在同一个临界区里完成：拆成两步就存在窗口期，
+    钩子在窗口期里加的那几个键会被清零带走，长年累月就是静默丢数。
+    临界区内只做内存拷贝，写盘放在锁外，钩子不会被 IO 挡住。
+    """
+    with PEND_LOCK:
+        if not PEND["touched"]:
+            return 0, 0.0
+        delta = PEND["keys"]
+        back = PEND["backspace"]
+        hourly = list(PEND["hourly"])
+        apps = dict(PEND["apps"])
+        last_ts = PEND["last_ts"]
+        PEND["keys"] = 0
+        PEND["backspace"] = 0
+        PEND["hourly"] = [0] * 24
+        PEND["apps"] = {}
+        PEND["last_ts"] = 0.0
+        PEND["touched"] = False
+
+    with store.lock:
+        day = store.day()
+        day["keys"] += delta
+        day["backspace"] += back
+        h = day["hourly"]
+        for i in range(24):
+            if hourly[i]:
+                h[i] += hourly[i]
+        for k, v in apps.items():
+            day["apps"][k] = day["apps"].get(k, 0) + v
+        if day["first_ts"] is None:
+            day["first_ts"] = dt.datetime.now().isoformat(timespec="seconds")
+        store.save()
+    return delta, last_ts
+
+
+# ---------------------------------------------------------------- 报告窗口
+
+FONT = "Microsoft YaHei UI"
+
+
+def human(n):
+    if n >= 10000:
+        return "%.1f 万" % (n / 10000.0)
+    return "%d" % n
+
+
+def fmt_dur(sec):
+    sec = int(sec)
+    h, m = sec // 3600, (sec % 3600) // 60
+    if h:
+        return "%d 小时 %d 分" % (h, m)
+    if m:
+        return "%d 分钟" % m
+    return "%d 秒" % sec
+
+
+def peak_range(hourly):
+    if not any(hourly):
+        return "还没开始"
+    i = max(range(24), key=lambda k: hourly[k])
+    return "%02d:00 - %02d:00" % (i, (i + 1) % 24)
+
+
+def render_report(store, date_key=None, on_ready=None):
+    import tkinter as tk
+
+    date_key = date_key or today_key()
+    day = store.day(date_key)
+    days = store.data["days"]
+    yk = (dt.date.fromisoformat(date_key) - dt.timedelta(days=1)).isoformat()
+    yday = days.get(yk) or new_day()
+
+    bg = "#f5f6f8"
+    card = "#ffffff"
+    ink = "#15171a"
+    sub = "#8b9099"
+    accent = "#2f6bff"
+    hot = "#ff8a1f"
+
+    root = tk.Tk()
+    root.title("打字统计")
+    root.configure(bg=bg)
+    root.resizable(False, False)
+    root.attributes("-topmost", True)
+
+    W, H = 440, 620
+    sw = root.winfo_screenwidth()
+    sh = root.winfo_screenheight()
+    root.geometry("%dx%d+%d+%d" % (W, H, (sw - W) // 2, max(40, (sh - H) // 2 - 30)))
+
+    def card_box(pady=(0, 0)):
+        outer = tk.Frame(root, bg=bg)
+        outer.pack(fill="x", padx=22, pady=pady)
+        f = tk.Frame(outer, bg=card)
+        f.pack(fill="x")
+        return f
+
+    # 顶部标题
+    top = tk.Frame(root, bg=bg)
+    top.pack(fill="x", padx=24, pady=(22, 6))
+    d = dt.date.fromisoformat(date_key)
+    tk.Label(top, text="%d 月 %d 日 · 打字统计" % (d.month, d.day),
+             bg=bg, fg=ink, font=(FONT, 15, "bold")).pack(anchor="w")
+    tk.Label(top, text=time.strftime("%H:%M") + " 生成", bg=bg, fg=sub,
+             font=(FONT, 9)).pack(anchor="w", pady=(2, 0))
+
+    # 主数字卡
+    f1 = card_box((14, 0))
+    inner = tk.Frame(f1, bg=card)
+    inner.pack(fill="x", padx=20, pady=18)
+    tk.Label(inner, text="今天一共打了", bg=card, fg=sub, font=(FONT, 10)).pack(anchor="w")
+    line = tk.Frame(inner, bg=card)
+    line.pack(anchor="w", pady=(2, 0))
+    tk.Label(line, text=human(day["keys"]), bg=card, fg=ink,
+             font=(FONT, 40, "bold")).pack(side="left")
+    tk.Label(line, text=" 次按键", bg=card, fg=sub,
+             font=(FONT, 12)).pack(side="left", pady=(18, 0))
+
+    diff = day["keys"] - yday["keys"]
+    if yday["keys"] > 0:
+        if diff >= 0:
+            pct = diff / float(yday["keys"]) * 100
+            cmp_txt, cmp_fg = "比昨天多 %s（+%.0f%%）" % (human(diff), pct), "#12a150"
+        else:
+            pct = -diff / float(yday["keys"]) * 100
+            cmp_txt, cmp_fg = "比昨天少 %s（-%.0f%%）" % (human(-diff), pct), "#c2410c"
+    else:
+        cmp_txt, cmp_fg = "昨天没有记录", sub
+    tk.Label(inner, text=cmp_txt, bg=card, fg=cmp_fg, font=(FONT, 9)).pack(anchor="w", pady=(4, 0))
+
+    # 三宫格
+    f2 = card_box((12, 0))
+    grid = tk.Frame(f2, bg=card)
+    grid.pack(fill="x", padx=12, pady=14)
+    items = [("最忙时段", peak_range(day["hourly"])),
+             ("删除键", "%d 次" % day["backspace"]),
+             ("动着的时间", fmt_dur(day["active_seconds"]))]
+    for i, (k, v) in enumerate(items):
+        cell = tk.Frame(grid, bg=card)
+        cell.grid(row=0, column=i, sticky="nsew")
+        grid.columnconfigure(i, weight=1)
+        tk.Label(cell, text=v, bg=card, fg=ink, font=(FONT, 12, "bold")).pack()
+        tk.Label(cell, text=k, bg=card, fg=sub, font=(FONT, 9)).pack(pady=(2, 0))
+
+    # 24 小时柱状图
+    f3 = card_box((12, 0))
+    ch = tk.Frame(f3, bg=card)
+    ch.pack(fill="x", padx=16, pady=(14, 4))
+    tk.Label(ch, text="全天分布", bg=card, fg=ink,
+             font=(FONT, 10, "bold")).pack(anchor="w")
+    cw, chh = 372, 96
+    cv = tk.Canvas(ch, width=cw, height=chh, bg=card, highlightthickness=0)
+    cv.pack(anchor="w", pady=(8, 0))
+    hourly = day["hourly"]
+    mx = max(hourly) if any(hourly) else 1
+    bw = cw / 24.0
+    peak_i = max(range(24), key=lambda k: hourly[k]) if any(hourly) else -1
+    base = chh - 16
+    cv.create_line(0, base, cw, base, fill="#e6e8ec")
+    for i, v in enumerate(hourly):
+        x0 = i * bw + 1.5
+        x1 = x0 + bw - 3
+        if v:
+            hgt = max(2.0, (v / float(mx)) * (chh - 24))
+            cv.create_rectangle(x0, base - hgt, x1, base,
+                                fill=(hot if i == peak_i else accent), outline="")
+    for i in (0, 6, 12, 18, 23):
+        cv.create_text(i * bw + bw / 2, chh - 5, text=str(i), fill="#a4a8b0",
+                       font=(FONT, 7))
+
+    # 应用分布
+    f4 = card_box((12, 0))
+    ap = tk.Frame(f4, bg=card)
+    ap.pack(fill="x", padx=16, pady=14)
+    tk.Label(ap, text="主要在哪儿打的", bg=card, fg=ink,
+             font=(FONT, 10, "bold")).pack(anchor="w")
+    apps = sorted(day["apps"].items(), key=lambda kv: -kv[1])[:TOPN]
+    if not apps:
+        tk.Label(ap, text="还没有记录", bg=card, fg=sub, font=(FONT, 9)).pack(anchor="w", pady=(6, 0))
+    for name, cnt in apps:
+        row = tk.Frame(ap, bg=card)
+        row.pack(fill="x", pady=(6, 0))
+        tk.Label(row, text=name, bg=card, fg=ink, font=(FONT, 9),
+                 width=14, anchor="w").pack(side="left")
+        barw = int(cnt / float(max(1, day["keys"])) * 200)
+        tk.Frame(row, bg=accent, height=6, width=max(2, barw)).pack(side="left", pady=2)
+        tk.Label(row, text=" %.0f%%" % (cnt * 100.0 / max(1, day["keys"])),
+                 bg=card, fg=sub, font=(FONT, 8)).pack(side="left")
+
+    tk.Label(root, text="含中英文、数字、标点、表情面板的全部按键", bg=bg, fg="#b3b7bf",
+             font=(FONT, 8)).pack(pady=(10, 0))
+
+    btns = tk.Frame(root, bg=bg)
+    btns.pack(pady=(10, 14))
+    tk.Button(btns, text="知道了", command=root.destroy, font=(FONT, 10),
+              bg=accent, fg="white", relief="flat", width=12, height=1,
+              activebackground="#1e54d8", activeforeground="white",
+              cursor="hand2").pack(side="left", padx=6)
+
+    def copy_text():
+        txt = ("%s 打字统计\n一共 %d 次按键，删除 %d 次\n最忙时段 %s\n动着的时间 %s\n"
+               % (date_key, day["keys"], day["backspace"],
+                  peak_range(day["hourly"]), fmt_dur(day["active_seconds"])))
+        root.clipboard_clear()
+        root.clipboard_append(txt)
+
+    tk.Button(btns, text="复制文字版", command=copy_text, font=(FONT, 10),
+              bg="#eceef2", fg=ink, relief="flat", width=12, height=1,
+              activebackground="#e0e3e9", cursor="hand2").pack(side="left", padx=6)
+
+    # 按内容实际高度重排，避免不同字体/缩放下被裁切
+    root.update_idletasks()
+    rw = max(440, root.winfo_reqwidth())
+    rh = root.winfo_reqheight()
+    root.geometry("%dx%d+%d+%d" % (rw, rh, (sw - rw) // 2,
+                                   max(30, (sh - rh) // 2 - 40)))
+
+    root.bind("<Escape>", lambda e: root.destroy())
+    try:
+        root.lift()
+        root.focus_force()
+        root.after(600, lambda: root.attributes("-topmost", True))
+    except Exception:
+        pass
+
+    # 窗口真正立起来了才回调，调用方拿这个信号去落"今天已弹过"的标记
+    if on_ready:
+        try:
+            root.update()
+            on_ready()
+        except Exception:
+            log_error()
+    root.mainloop()
+
+
+REPORT_BUSY = [False]      # 窗口正在显示中，别叠第二个
+REPORT_RETRY_AT = [0.0]    # 上次失败后的冷却时间
+
+
+def _mark_shown(store, date_key):
+    with store.lock:
+        store.day(date_key)["report_shown"] = True
+        store.save()
+
+
+def show_report_async(store, date_key=None, mark_on_ready=True):
+    """起一个线程显示统计窗口。
+
+    成功显示 → 回调里把 report_shown 落成 True；
+    中途抛异常 → 什么都不标记，记日志并冷却 5 分钟后再试，
+                 避免"标记了但其实没弹出来，当天就再也不弹"。
+    """
+    if REPORT_BUSY[0]:
+        return False
+    REPORT_BUSY[0] = True
+    dk = date_key or today_key()
+
+    def run():
+        try:
+            ready = (lambda: _mark_shown(store, dk)) if mark_on_ready else None
+            render_report(store, dk, on_ready=ready)
+        except Exception:
+            log_error()
+            REPORT_RETRY_AT[0] = time.monotonic() + 300.0
+        finally:
+            REPORT_BUSY[0] = False
+
+    threading.Thread(target=run, daemon=True).start()
+    return True
+
+
+# ---------------------------------------------------------------- 主循环
+
+def single_instance_guard():
+    tag = hashlib.md5(DATA_DIR.lower().encode("utf-8")).hexdigest()[:10]
+    name = "Local\\TypeCount_%s" % tag
+    ctypes.set_last_error(0)
+    h = kernel32.CreateMutexW(None, False, name)
+    if ctypes.get_last_error() == 183:
+        return None
+    return h
+
+
+def start_hook():
+    """低层键盘钩必须装在有消息循环的那个线程里，所以在 pump 线程内安装。"""
+    ready = threading.Event()
+    ok = [False]
+
+    def pump():
+        HOOK_REF[0] = HOOKPROC(_hook_proc)
+        ctypes.set_last_error(0)
+        HOOK_HANDLE[0] = user32.SetWindowsHookExW(WH_KEYBOARD_LL, HOOK_REF[0],
+                                                  kernel32.GetModuleHandleW(None), 0)
+        if not HOOK_HANDLE[0]:
+            HOOK_ERR[0] = ctypes.get_last_error()
+            ready.set()
+            return
+        ok[0] = True
+        ready.set()
+        msg = wt.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+    threading.Thread(target=pump, daemon=True).start()
+    ready.wait(3.0)
+    return ok[0]
+
+
+def run_daemon():
+    store = Store()
+    if not start_hook():
+        log_error("键盘钩子安装失败，Win32 错误码 %d（可能被杀软/权限拦截）" % HOOK_ERR[0])
+        return
+    _write_pid()
+    import atexit
+    atexit.register(_remove_pid)
+    prev = time.time()
+    try:
+        while True:
+            time.sleep(FLUSH_SEC)
+            now = time.time()
+            typed, last_ts = flush_once(store)
+            if typed and last_ts:
+                span = min(max(0.0, last_ts - prev), FLUSH_SEC)
+                with store.lock:
+                    store.day()["active_seconds"] += span
+                    store.save()
+            prev = now
+            _maybe_report(store)
+    finally:
+        _remove_pid()
+
+
+_last_check = [0.0]
+
+
+def _maybe_report(store):
+    t = time.monotonic()
+    if t - _last_check[0] < CHECK_SEC:
+        return
+    _last_check[0] = t
+    if REPORT_BUSY[0] or t < REPORT_RETRY_AT[0]:
+        return
+    now = dt.datetime.now()
+    with store.lock:
+        day = store.day()
+        if now.hour < REPORT_HOUR or day.get("report_shown") or day["keys"] <= 0:
+            return
+    # 注意：这里不再预先把 report_shown 置 True。
+    # 标记由窗口显示成功的回调负责，弹窗失败就保持 False，冷却后可重试。
+    show_report_async(store)
+
+
+def install_startup():
+    """开机自启不走写死的 Python 路径，而是交给同目录的 VBS 自己去寻。
+
+    这样换 Python 版本、换用户名、搬文件夹都不会失效。
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    vbs = os.path.join(here, "启动后台统计.vbs")
+    startup = os.path.join(os.environ["APPDATA"],
+                           r"Microsoft\Windows\Start Menu\Programs\Startup")
+    os.makedirs(startup, exist_ok=True)
+    lnk = os.path.join(startup, "打字统计.lnk")
+    wscript = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                           "System32", "wscript.exe")
+    if os.path.exists(vbs) and os.path.exists(wscript):
+        target, args = wscript, '"%s"' % vbs
+    else:  # 没有 VBS 时退回直连，仍然尽量不写死版本号
+        pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+        target = pyw if os.path.exists(pyw) else sys.executable
+        args = '"%s"' % os.path.join(here, "typecount.py")
+    ps = (
+        "$s=New-Object -ComObject WScript.Shell;"
+        "$l=$s.CreateShortcut('%s');"
+        "$l.TargetPath='%s';$l.Arguments='%s';"
+        "$l.WorkingDirectory='%s';$l.WindowStyle=7;$l.Description='打字统计';$l.Save()"
+        % (lnk, target, args, here)
+    )
+    os.system('powershell -NoProfile -WindowStyle Hidden -Command "%s"' % ps)
+    return lnk
+
+
+def main():
+    args = sys.argv[1:]
+    if "--version" in args:
+        print("TypeCount %s" % VERSION)
+        return
+    if "--report" in args:
+        # 手动查看：不改 report_shown，免得把晚上的定时汇报吞掉
+        render_report(Store())
+        return
+    if "--stats" in args:
+        s = Store()
+        d = s.day()
+        print("日期:", today_key())
+        print("按键:", d["keys"])
+        print("退格:", d["backspace"])
+        print("活跃秒:", round(d["active_seconds"], 1))
+        print("最忙时段:", peak_range(d["hourly"]))
+        print("应用:", sorted(d["apps"].items(), key=lambda kv: -kv[1])[:5])
+        print("已经弹过报告:", d["report_shown"])
+        return
+    if "--install" in args:
+        print(install_startup())
+        return
+
+    if not single_instance_guard():
+        return
+    run_daemon()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        log_error()
