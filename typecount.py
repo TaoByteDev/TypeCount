@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-打字统计 TypeCount  v1.1.2
+打字统计 TypeCount  v1.2.0
 ----------------
 后台静默监听全局按键（中文、英文、数字、符号、表情面板全都算），
 每 5 秒把增量落盘，每晚 22:00 弹出「今天打了多少」。
@@ -16,7 +16,6 @@ import ctypes
 import ctypes.wintypes as wt
 import datetime as dt
 import gc
-import hashlib
 import json
 import os
 import sys
@@ -24,7 +23,7 @@ import threading
 import time
 import traceback
 
-VERSION = "1.1.2"
+VERSION = "1.2.0"
 
 REPORT_HOUR = int(os.environ.get("TYPECOUNT_REPORT_HOUR", "22"))
 FLUSH_SEC = 5.0
@@ -371,12 +370,37 @@ def render_report(store, date_key=None, on_ready=None):
     yk = (dt.date.fromisoformat(date_key) - dt.timedelta(days=1)).isoformat()
     yday = days.get(yk) or new_day()
 
-    bg = "#f5f6f8"
-    card = "#ffffff"
-    ink = "#15171a"
-    sub = "#8b9099"
-    accent = "#2f6bff"
-    hot = "#ff8a1f"
+    # 配色跟随系统的明暗模式，不改数据、不联网，只读一个注册表值
+    def prefers_light():
+        try:
+            import winreg
+            k = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                               r"Software\Microsoft\Windows\CurrentVersion"
+                               r"\Themes\Personalize")
+            v, _ = winreg.QueryValueEx(k, "AppsUseLightTheme")
+            winreg.CloseKey(k)
+            return bool(v)
+        except Exception:
+            return True
+
+    theme = os.environ.get("TYPECOUNT_THEME", "auto").lower()
+    if theme == "dark":
+        light_mode = False
+    elif theme == "light":
+        light_mode = True
+    else:
+        light_mode = prefers_light()
+
+    if light_mode:
+        bg, card, ink, sub = "#eef1f6", "#ffffff", "#101216", "#8b9099"
+        line, accent, hot = "#e7ebf2", "#2f6bff", "#ff8a1f"
+        ghost, track = "#f1f4f9", "#eef1f6"
+        green, orange = "#0f9d58", "#d9480f"
+    else:
+        bg, card, ink, sub = "#0d0f14", "#171a21", "#f3f5f9", "#8d93a1"
+        line, accent, hot = "#252a34", "#4d84ff", "#ff9a3c"
+        ghost, track = "#1e232d", "#232936"
+        green, orange = "#3ddc84", "#ff8a5c"
 
     root = tk.Tk()
     root.title("打字统计")
@@ -384,137 +408,190 @@ def render_report(store, date_key=None, on_ready=None):
     root.resizable(False, False)
     root.attributes("-topmost", True)
 
-    W, H = 440, 620
+    W = 460
     sw = root.winfo_screenwidth()
     sh = root.winfo_screenheight()
-    root.geometry("%dx%d+%d+%d" % (W, H, (sw - W) // 2, max(40, (sh - H) // 2 - 30)))
 
-    def card_box(pady=(0, 0)):
-        outer = tk.Frame(root, bg=bg)
-        outer.pack(fill="x", padx=22, pady=pady)
-        f = tk.Frame(outer, bg=card)
-        f.pack(fill="x")
-        return f
+    cv = tk.Canvas(root, width=W, height=640, bg=bg, highlightthickness=0)
+    cv.pack()
 
-    # 顶部标题
-    top = tk.Frame(root, bg=bg)
-    top.pack(fill="x", padx=24, pady=(22, 6))
+    def rrect(x0, y0, x1, y1, r, **kw):
+        pts = [x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r,
+               x1, y1 - r, x1, y1, x1 - r, y1, x0 + r, y1,
+               x0, y1, x0, y1 - r, x0, y0 + r, x0, y0]
+        return cv.create_polygon(pts, smooth=True, splinesteps=28, **kw)
+
+    def shadow(x0, y0, x1, y1, r):
+        # Tk 没有半透明，用两层比背景稍深的圆角模拟一点浮起感
+        rrect(x0, y0 + 3, x1, y1 + 3, r, fill=line, outline="")
+        rrect(x0, y0 + 1, x1, y1 + 1, r, fill=line, outline="")
+
+    pad = 20
+    x0, x1 = pad, W - pad
+
+    # ---------- 顶部 ----------
     d = dt.date.fromisoformat(date_key)
-    tk.Label(top, text="%d 月 %d 日 · 打字统计" % (d.month, d.day),
-             bg=bg, fg=ink, font=(FONT, 15, "bold")).pack(anchor="w")
-    tk.Label(top, text=time.strftime("%H:%M") + " 生成", bg=bg, fg=sub,
-             font=(FONT, 9)).pack(anchor="w", pady=(2, 0))
+    week = "一二三四五六日"[d.weekday()]
+    date_id = cv.create_text(24, 30, text="%d 月 %d 日" % (d.month, d.day),
+                             anchor="w", fill=ink, font=(FONT, 17, "bold"))
+    dbox = cv.bbox(date_id)
+    cv.create_text(dbox[2] + 10, 33, text="周" + week, anchor="w",
+                   fill=sub, font=(FONT, 10))
+    cv.create_text(W - 24, 32, text=time.strftime("%H:%M") + " 生成", anchor="e",
+                   fill=sub, font=(FONT, 9))
 
-    # 主数字卡
-    f1 = card_box((14, 0))
-    inner = tk.Frame(f1, bg=card)
-    inner.pack(fill="x", padx=20, pady=18)
-    tk.Label(inner, text="今天一共打了", bg=card, fg=sub, font=(FONT, 10)).pack(anchor="w")
-    line = tk.Frame(inner, bg=card)
-    line.pack(anchor="w", pady=(2, 0))
-    tk.Label(line, text=human(day["keys"]), bg=card, fg=ink,
-             font=(FONT, 40, "bold")).pack(side="left")
-    tk.Label(line, text=" 次按键", bg=card, fg=sub,
-             font=(FONT, 12)).pack(side="left", pady=(18, 0))
+    # ---------- 主数字卡 ----------
+    hy0, hy1 = 54, 178
+    shadow(x0, hy0, x1, hy1, 18)
+    rrect(x0, hy0, x1, hy1, 18, fill=card, outline="")
+
+    cv.create_text(x0 + 20, hy0 + 24, text="今天一共打了", anchor="w",
+                   fill=sub, font=(FONT, 10))
+    num = cv.create_text(x0 + 20, hy0 + 70, text=human(day["keys"]), anchor="w",
+                         fill=ink, font=(FONT, 42, "bold"))
+    bx = cv.bbox(num)
+    cv.create_text(bx[2] + 10, hy0 + 82, text="次按键", anchor="w",
+                   fill=sub, font=(FONT, 11))
 
     diff = day["keys"] - yday["keys"]
     if yday["keys"] > 0:
         if diff >= 0:
             pct = diff / float(yday["keys"]) * 100
-            cmp_txt, cmp_fg = "比昨天多 %s（+%.0f%%）" % (human(diff), pct), "#12a150"
+            cmp_txt = "▲ 比昨天多 %s（+%.0f%%）" % (human(diff), pct)
+            cmp_fg, chip = green, ghost
         else:
             pct = -diff / float(yday["keys"]) * 100
-            cmp_txt, cmp_fg = "比昨天少 %s（-%.0f%%）" % (human(-diff), pct), "#c2410c"
+            cmp_txt = "▼ 比昨天少 %s（-%.0f%%）" % (human(-diff), pct)
+            cmp_fg, chip = orange, ghost
     else:
-        cmp_txt, cmp_fg = "昨天没有记录", sub
-    tk.Label(inner, text=cmp_txt, bg=card, fg=cmp_fg, font=(FONT, 9)).pack(anchor="w", pady=(4, 0))
+        cmp_txt, cmp_fg, chip = "· 昨天没有记录", sub, ghost
 
-    # 三宫格
-    f2 = card_box((12, 0))
-    grid = tk.Frame(f2, bg=card)
-    grid.pack(fill="x", padx=12, pady=14)
+    chip_w = 16 + len(cmp_txt) * 7
+    rrect(x0 + 20, hy0 + 100, x0 + 20 + chip_w, hy0 + 100 + 24, 12, fill=chip, outline="")
+    cv.create_text(x0 + 30, hy0 + 112, text=cmp_txt, anchor="w", fill=cmp_fg,
+                   font=(FONT, 9))
+
+    # ---------- 三宫格 ----------
+    my0, my1 = 190, 272
+    shadow(x0, my0, x1, my1, 16)
+    rrect(x0, my0, x1, my1, 16, fill=card, outline="")
     items = [("最忙时段", peak_range(day["hourly"])),
              ("删除键", "%d 次" % day["backspace"]),
              ("动着的时间", fmt_dur(day["active_seconds"]))]
+    span = (x1 - x0) / 3.0
     for i, (k, v) in enumerate(items):
-        cell = tk.Frame(grid, bg=card)
-        cell.grid(row=0, column=i, sticky="nsew")
-        grid.columnconfigure(i, weight=1)
-        tk.Label(cell, text=v, bg=card, fg=ink, font=(FONT, 12, "bold")).pack()
-        tk.Label(cell, text=k, bg=card, fg=sub, font=(FONT, 9)).pack(pady=(2, 0))
+        cx = x0 + span * (i + 0.5)
+        cv.create_text(cx, my0 + 32, text=v, anchor="center", fill=ink,
+                       font=(FONT, 13, "bold"))
+        cv.create_text(cx, my0 + 56, text=k, anchor="center", fill=sub,
+                       font=(FONT, 9))
+        if i:
+            cv.create_line(x0 + span * i, my0 + 20, x0 + span * i, my1 - 20,
+                           fill=line)
 
-    # 24 小时柱状图
-    f3 = card_box((12, 0))
-    ch = tk.Frame(f3, bg=card)
-    ch.pack(fill="x", padx=16, pady=(14, 4))
-    tk.Label(ch, text="全天分布", bg=card, fg=ink,
-             font=(FONT, 10, "bold")).pack(anchor="w")
-    cw, chh = 372, 96
-    cv = tk.Canvas(ch, width=cw, height=chh, bg=card, highlightthickness=0)
-    cv.pack(anchor="w", pady=(8, 0))
+    # ---------- 全天分布 ----------
+    cy0, cy1 = 284, 440
+    shadow(x0, cy0, x1, cy1, 16)
+    rrect(x0, cy0, x1, cy1, 16, fill=card, outline="")
+    cv.create_text(x0 + 20, cy0 + 24, text="全天分布", anchor="w", fill=ink,
+                   font=(FONT, 10, "bold"))
     hourly = day["hourly"]
     mx = max(hourly) if any(hourly) else 1
-    bw = cw / 24.0
     peak_i = max(range(24), key=lambda k: hourly[k]) if any(hourly) else -1
-    base = chh - 16
-    cv.create_line(0, base, cw, base, fill="#e6e8ec")
+    if peak_i >= 0:
+        cv.create_text(x1 - 20, cy0 + 24, text="峰值 %s 次" % human(hourly[peak_i]),
+                       anchor="e", fill=hot, font=(FONT, 9))
+
+    area_y0, area_y1 = cy0 + 44, cy1 - 34
+    base = area_y1
+    cv.create_line(x0 + 18, base, x1 - 18, base, fill=line)
+    bw = (x1 - 18 - (x0 + 18)) / 24.0
     for i, v in enumerate(hourly):
-        x0 = i * bw + 1.5
-        x1 = x0 + bw - 3
+        bx0 = x0 + 18 + i * bw + 1.4
+        bx1 = bx0 + bw - 2.8
         if v:
-            hgt = max(2.0, (v / float(mx)) * (chh - 24))
-            cv.create_rectangle(x0, base - hgt, x1, base,
-                                fill=(hot if i == peak_i else accent), outline="")
-    for i in (0, 6, 12, 18, 23):
-        cv.create_text(i * bw + bw / 2, chh - 5, text=str(i), fill="#a4a8b0",
-                       font=(FONT, 7))
+            hgt = max(3.0, (v / float(mx)) * (base - area_y0))
+            rrect(bx0, base - hgt, bx1, base, 3,
+                  fill=(hot if i == peak_i else accent), outline="")
+        else:
+            cv.create_line(bx0, base, bx1, base, fill=track, width=3)
+        if i in (0, 6, 12, 18, 23):
+            cv.create_text(bx0 + (bw - 2.8) / 2.0, cy1 - 16, text=str(i),
+                           anchor="center", fill=sub, font=(FONT, 8))
 
-    # 应用分布
-    f4 = card_box((12, 0))
-    ap = tk.Frame(f4, bg=card)
-    ap.pack(fill="x", padx=16, pady=14)
-    tk.Label(ap, text="主要在哪儿打的", bg=card, fg=ink,
-             font=(FONT, 10, "bold")).pack(anchor="w")
+    # ---------- 主要在哪儿打的 ----------
     apps = sorted(day["apps"].items(), key=lambda kv: -kv[1])[:TOPN]
+    row_h = 30
+    ay0 = 452
+    ay1 = ay0 + 56 + max(1, len(apps)) * row_h
+    shadow(x0, ay0, x1, ay1, 16)
+    rrect(x0, ay0, x1, ay1, 16, fill=card, outline="")
+    cv.create_text(x0 + 20, ay0 + 24, text="主要在哪儿打的", anchor="w", fill=ink,
+                   font=(FONT, 10, "bold"))
+
     if not apps:
-        tk.Label(ap, text="还没有记录", bg=card, fg=sub, font=(FONT, 9)).pack(anchor="w", pady=(6, 0))
-    for name, cnt in apps:
-        row = tk.Frame(ap, bg=card)
-        row.pack(fill="x", pady=(6, 0))
-        tk.Label(row, text=name, bg=card, fg=ink, font=(FONT, 9),
-                 width=14, anchor="w").pack(side="left")
-        barw = int(cnt / float(max(1, day["keys"])) * 200)
-        tk.Frame(row, bg=accent, height=6, width=max(2, barw)).pack(side="left", pady=2)
-        tk.Label(row, text=" %.0f%%" % (cnt * 100.0 / max(1, day["keys"])),
-                 bg=card, fg=sub, font=(FONT, 8)).pack(side="left")
+        cv.create_text(x0 + 20, ay0 + 60, text="还没有记录", anchor="w",
+                       fill=sub, font=(FONT, 9))
+    colors = [accent, hot, green, "#9a6bff"]
+    total = max(1, day["keys"])
+    for i, (name, cnt) in enumerate(apps):
+        ry = ay0 + 52 + i * row_h
+        col = colors[i % len(colors)]
+        cv.create_oval(x0 + 20, ry + 3, x0 + 30, ry + 13, fill=col, outline="")
+        pretty = app_label(name) or name
+        label = pretty if len(pretty) <= 10 else pretty[:9] + "…"
+        cv.create_text(x0 + 38, ry + 8, text=label, anchor="w", fill=ink,
+                       font=(FONT, 9))
+        trx0, trx1 = x0 + 150, x1 - 74
+        rrect(trx0, ry + 5, trx1, ry + 11, 3, fill=track, outline="")
+        wbar = (trx1 - trx0) * (cnt / float(total))
+        if wbar >= 3:
+            rrect(trx0, ry + 5, trx0 + wbar, ry + 11, 3, fill=col, outline="")
+        cv.create_text(x1 - 20, ry + 8, text="%d%%" % round(cnt * 100.0 / total),
+                       anchor="e", fill=sub, font=(FONT, 9))
 
-    tk.Label(root, text="含中英文、数字、标点、表情面板的全部按键", bg=bg, fg="#b3b7bf",
-             font=(FONT, 8)).pack(pady=(10, 0))
+    # ---------- 底部按钮 ----------
+    by0 = ay1 + 18
+    by1 = by0 + 36
+    note_y = by1 + 22
+    H = note_y + 14
 
-    btns = tk.Frame(root, bg=bg)
-    btns.pack(pady=(10, 14))
-    tk.Button(btns, text="知道了", command=root.destroy, font=(FONT, 10),
-              bg=accent, fg="white", relief="flat", width=12, height=1,
-              activebackground="#1e54d8", activeforeground="white",
-              cursor="hand2").pack(side="left", padx=6)
+    def pill(x_from, w, fill, fg, text, tag, outline=""):
+        r = rrect(x_from, by0, x_from + w, by1, 18, fill=fill, outline=outline)
+        cv.itemconfigure(r, tags=(tag,))
+        return cv.create_text(x_from + w / 2.0, by0 + 18, text=text, fill=fg,
+                              font=(FONT, 10), tags=("txt_" + tag,))
 
-    def copy_text():
+    pill(24, 150, accent, "#ffffff", "知道了", "ok")
+    cv.tag_bind("ok", "<Button-1>", lambda e: root.destroy())
+
+    copy_label = pill(186, 150, card, ink, "复制文字版", "copy", outline=line)
+    cv.tag_bind("copy", "<Button-1>", lambda e: do_copy())
+
+    def do_copy():
         txt = ("%s 打字统计\n一共 %d 次按键，删除 %d 次\n最忙时段 %s\n动着的时间 %s\n"
                % (date_key, day["keys"], day["backspace"],
                   peak_range(day["hourly"]), fmt_dur(day["active_seconds"])))
         root.clipboard_clear()
         root.clipboard_append(txt)
+        cv.itemconfigure(copy_label, text="已复制")
+        root.after(1200, lambda: cv.itemconfigure(copy_label, text="复制文字版"))
 
-    tk.Button(btns, text="复制文字版", command=copy_text, font=(FONT, 10),
-              bg="#eceef2", fg=ink, relief="flat", width=12, height=1,
-              activebackground="#e0e3e9", cursor="hand2").pack(side="left", padx=6)
+    cv.create_text(W / 2.0, note_y, anchor="center",
+                   text="含中英文、数字、标点、表情面板的全部按键",
+                   fill=sub, font=(FONT, 8))
 
-    # 按内容实际高度重排，避免不同字体/缩放下被裁切
-    root.update_idletasks()
-    rw = max(440, root.winfo_reqwidth())
-    rh = root.winfo_reqheight()
-    root.geometry("%dx%d+%d+%d" % (rw, rh, (sw - rw) // 2,
-                                   max(30, (sh - rh) // 2 - 40)))
+    # 鼠标移到按钮上有反馈，纯视觉
+    def hover(fill_in, fill_out):
+        cv.tag_bind("copy", "<Enter>", lambda e: cv.itemconfigure("copy", fill=fill_in))
+        cv.tag_bind("copy", "<Leave>", lambda e: cv.itemconfigure("copy", fill=fill_out))
+
+    hover(line, ghost)
+
+    cv.configure(height=H)
+    root.geometry("%dx%d+%d+%d" % (W, H, (sw - W) // 2, max(30, (sh - H) // 2 - 30)))
+
+    root.bind("<Escape>", lambda e: root.destroy())
 
     root.bind("<Escape>", lambda e: root.destroy())
     try:
@@ -523,6 +600,21 @@ def render_report(store, date_key=None, on_ready=None):
         root.after(600, lambda: root.attributes("-topmost", True))
     except Exception:
         pass
+
+    # 深色主题下把标题栏一起染黑，不然一片白框配黑卡片很割裂
+    if not light_mode:
+        try:
+            u32 = ctypes.WinDLL("user32")
+            u32.GetParent.restype = ctypes.c_void_p
+            u32.GetParent.argtypes = [ctypes.c_void_p]
+            dwm = ctypes.WinDLL("dwmapi")
+            hwnd = u32.GetParent(root.winfo_id())
+            on = ctypes.c_int(1)
+            # 20 = DWMWA_USE_IMMERSIVE_DARK_MODE，19 是旧版 Windows 的编号
+            dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(on), 4)
+            dwm.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(on), 4)
+        except Exception:
+            pass
 
     # 窗口内部的任何异常都收进 failure，退出时统一抛回调度线程。
     # 之前只 log 不上抛，show_report_async 看不到失败，300 秒冷却就不会触发。
@@ -643,8 +735,20 @@ def show_report_async(store, date_key=None, mark_on_ready=True):
 
 # ---------------------------------------------------------------- 主循环
 
+def stable_tag(s):
+    """FNV-1a，只为算一个稳定的互斥量名字。
+
+    不用 hashlib 是为了省内存：md5 会把 _hashlib 和 OpenSSL 两个 DLL 拖进来，
+    实测常驻进程多占 2 MB 左右，这个工具用不着密码学强度。
+    """
+    h = 2166136261
+    for b in s.encode("utf-8"):
+        h = ((h ^ b) * 16777619) & 0xFFFFFFFF
+    return "%08x" % h
+
+
 def single_instance_guard():
-    tag = hashlib.md5(DATA_DIR.lower().encode("utf-8")).hexdigest()[:10]
+    tag = stable_tag(DATA_DIR.lower())
     name = "Local\\TypeCount_%s" % tag
     ctypes.set_last_error(0)
     h = kernel32.CreateMutexW(None, False, name)
