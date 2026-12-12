@@ -18,12 +18,13 @@ import datetime as dt
 import gc
 import json
 import os
+import queue
 import sys
 import threading
 import time
 import traceback
 
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 
 REPORT_HOUR = int(os.environ.get("TYPECOUNT_REPORT_HOUR", "22"))
 FLUSH_SEC = 5.0
@@ -232,6 +233,87 @@ def _resolve_app(hwnd):
     return label
 
 
+# ---------------------------------------------------------------- 监听状态
+
+ST_INIT = "init"
+ST_LISTEN = "listening"
+ST_PAUSED = "paused"
+ST_ERROR = "error"
+ST_QUIT = "quitting"
+
+ST_TEXT = {
+    ST_INIT: "初始化中",
+    ST_LISTEN: "正在监听",
+    ST_PAUSED: "已暂停",
+    ST_ERROR: "监听异常",
+    ST_QUIT: "正在退出",
+}
+
+
+class ListenerState(object):
+    """监听状态的唯一真相，暂停/恢复/异常都走这里。
+
+    暂停的边界就在这里定义：pause() 拿到锁并把状态改成 paused 之后，
+    任何后来进入 admit() 的按键一律返回 False 并计入 dropped。
+    钩子回调在暂停前已经进了临界区的，照常计数——那些是暂停之前发生的按键，
+    本来就不该丢。所以任何时刻都有：计数 + 忽略 = 回调总次数，不会重复也不会漏。
+    """
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.state = ST_INIT
+        self.reason = ""
+        self.dropped = 0            # 暂停期间被忽略的按键，不算数据丢失
+        self.seen = 0               # 进入 admit() 的总次数（含被忽略的）
+
+    def get(self):
+        with self.lock:
+            return self.state
+
+    def set(self, state, reason=""):
+        with self.lock:
+            self.state = state
+            if reason:
+                self.reason = reason
+        return state
+
+    def error(self, reason=""):
+        with self.lock:
+            self.state = ST_ERROR
+            self.reason = reason
+        log_error("listener error: %s" % reason)
+
+    def admit(self):
+        """钩子回调进门：给 False 表示这次按键不算数（暂停中）。"""
+        with self.lock:
+            self.seen += 1
+            if self.state == ST_PAUSED or self.state == ST_QUIT:
+                self.dropped += 1
+                return False
+            return True
+
+    def pause(self):
+        with self.lock:
+            if self.state != ST_LISTEN:
+                return False
+            self.state = ST_PAUSED
+            return True
+
+    def resume(self):
+        with self.lock:
+            if self.state != ST_PAUSED:
+                return False
+            self.state = ST_LISTEN
+            return True
+
+    def snapshot(self):
+        with self.lock:
+            return self.state, self.dropped, self.seen
+
+
+LISTENER = ListenerState()
+
+
 def on_key(vk):
     """钩子回调里跑的函数：只做整数运算和一次取窗口，绝不碰磁盘。
 
@@ -239,6 +321,9 @@ def on_key(vk):
     持锁时间以纳秒计，不会卡住打字，也不会让落盘线程等太久。
     """
     lbl = None
+    # 暂停判断放在最前面：暂停期间连前台窗口都不查，省得白费力气
+    if not LISTENER.admit():
+        return
     try:
         hw = user32.GetForegroundWindow()
         if hw != _fg[0]:
@@ -361,7 +446,13 @@ def peak_range(hourly):
     return "%02d:00 - %02d:00" % (i, (i + 1) % 24)
 
 
-def render_report(store, date_key=None, on_ready=None):
+def render_report(store, date_key=None, on_ready=None, parent=None):
+    """统计卡片。
+
+    不带 parent：自己建 Tk 并 mainloop（--report 命令行、现有测试都走这条路）。
+    带 parent：建成 Toplevel 并 wait_window，挂在主界面的 Tcl 解释器上——
+    两个 Tcl 解释器跨线程会直接 abort，这个是踩过的坑。
+    """
     import tkinter as tk
 
     date_key = date_key or today_key()
@@ -404,7 +495,7 @@ def render_report(store, date_key=None, on_ready=None):
         green, orange = "#3ddc84", "#ff8a5c"
         accent_hi = "#3f74e0"       # 主按钮悬停色
 
-    root = tk.Tk()
+    root = tk.Toplevel(parent) if parent is not None else tk.Tk()
     root.title("打字统计")
     root.configure(bg=bg)
     root.resizable(False, False)
@@ -655,7 +746,10 @@ def render_report(store, date_key=None, on_ready=None):
 
     if not failure:
         try:
-            root.mainloop()
+            if parent is not None:
+                root.wait_window()      # 挂在主界面下：等这个 Toplevel 关掉就回来
+            else:
+                root.mainloop()
         except Exception as e:
             _fail(e)
 
@@ -671,7 +765,8 @@ def render_report(store, date_key=None, on_ready=None):
     except Exception:
         pass
     del root
-    gc.collect()
+    if parent is None:
+        gc.collect()
 
     if failure:
         raise RuntimeError("report window failed: " + failure[0])
@@ -743,6 +838,259 @@ def show_report_async(store, date_key=None, mark_on_ready=True):
     return True
 
 
+# ---------------------------------------------------------------- 系统托盘
+#
+# 不引第三方托盘库（pystray 要配 Pillow，装完常驻多几 MB，还要额外打依赖说明），
+# 直接用 shell32 的 Shell_NotifyIconW，图标是两个随包发的小 ico 文件。
+# 托盘窗口是 message-only 窗口，挂在已有消息循环的那个线程上，不多开线程。
+
+WM_TRAY = 0x8001              # WM_APP + 1，托盘回调消息
+WM_NULL = 0x0000
+WM_QUIT = 0x0012
+WM_LBUTTONDBLCLK = 0x0203
+WM_RBUTTONUP = 0x0205
+NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
+NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_STATE = 0x1, 0x2, 0x4, 0x8
+IMAGE_ICON = 1
+LR_LOADFROMFILE = 0x10
+LR_DEFAULTSIZE = 0x40
+IDI_APPLICATION = 32512
+MF_STRING, MF_SEPARATOR, MF_GRAYED = 0, 0x800, 0x1
+TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_NONOTIFY = 0x100, 0x2, 0x80
+HWND_MESSAGE = -3
+
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+
+user32.CreateWindowExW.restype = ctypes.c_void_p
+user32.CreateWindowExW.argtypes = [wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD,
+                                   ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                   ctypes.c_void_p]
+user32.DefWindowProcW.restype = LRESULT
+user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+user32.RegisterClassW.argtypes = [ctypes.c_void_p]
+user32.LoadImageW.restype = ctypes.c_void_p
+user32.LoadImageW.argtypes = [ctypes.c_void_p, wt.LPCWSTR, wt.UINT,
+                              ctypes.c_int, ctypes.c_int, wt.UINT]
+user32.LoadIconW.restype = ctypes.c_void_p
+user32.LoadIconW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+user32.CreatePopupMenu.restype = ctypes.c_void_p
+user32.AppendMenuW.argtypes = [ctypes.c_void_p, wt.UINT, ctypes.c_size_t, wt.LPCWSTR]
+user32.TrackPopupMenu.restype = ctypes.c_int
+user32.TrackPopupMenu.argtypes = [ctypes.c_void_p, wt.UINT, ctypes.c_int, ctypes.c_int,
+                                  ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+user32.DestroyMenu.argtypes = [ctypes.c_void_p]
+user32.DestroyWindow.argtypes = [wt.HWND]
+user32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
+user32.SetForegroundWindow.argtypes = [wt.HWND]
+user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+user32.MessageBoxW.argtypes = [wt.HWND, wt.LPCWSTR, wt.LPCWSTR, wt.UINT]
+kernel32.GetCurrentThreadId.restype = wt.DWORD
+user32.PostThreadMessageW.argtypes = [wt.DWORD, wt.UINT, wt.WPARAM, wt.LPARAM]
+shell32.Shell_NotifyIconW.argtypes = [wt.DWORD, ctypes.c_void_p]
+
+
+class GUID(ctypes.Structure):
+    _fields_ = [("Data1", wt.DWORD), ("Data2", wt.WORD), ("Data3", wt.WORD),
+                ("Data4", ctypes.c_ubyte * 8)]
+
+
+class NOTIFYICONDATAW(ctypes.Structure):
+    """只声明到 szInfoTitle 为止，够用且不受不同 Windows 版本结构体长度差异影响。"""
+    _fields_ = [("cbSize", wt.DWORD),
+                ("hWnd", wt.HWND),
+                ("uID", wt.UINT),
+                ("uFlags", wt.UINT),
+                ("uCallbackMessage", wt.UINT),
+                ("hIcon", ctypes.c_void_p),
+                ("szTip", wt.WCHAR * 128),
+                ("dwState", wt.DWORD),
+                ("dwStateMask", wt.DWORD),
+                ("szInfo", wt.WCHAR * 256),
+                ("uVersion", wt.UINT),
+                ("szInfoTitle", wt.WCHAR * 64),
+                ("dwInfoFlags", wt.DWORD),
+                ("guidItem", GUID),
+                ("hBalloonIcon", ctypes.c_void_p)]
+
+
+class WNDCLASSW(ctypes.Structure):
+    _fields_ = [("style", wt.UINT),
+                ("lpfnWndProc", WNDPROC),
+                ("cbClsExtra", ctypes.c_int),
+                ("cbWndExtra", ctypes.c_int),
+                ("hInstance", ctypes.c_void_p),
+                ("hIcon", ctypes.c_void_p),
+                ("hCursor", ctypes.c_void_p),
+                ("hbrBackground", ctypes.c_void_p),
+                ("lpszMenuName", wt.LPCWSTR),
+                ("lpszClassName", wt.LPCWSTR)]
+
+
+def assets_dir():
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+
+
+class Tray(object):
+    """系统托盘。start() 必须跑在有消息循环的那个线程里。
+
+    on_open / on_toggle / on_status / on_quit 都是在这个线程里被调用的回调，
+    回调里绝对不能碰 Tk——只改状态、往队列里塞命令。
+    """
+
+    MENU_OPEN = 1
+    MENU_TOGGLE = 2
+    MENU_STATUS = 3
+    MENU_QUIT = 4
+
+    def __init__(self, tip="打字统计", on_open=None, on_toggle=None,
+                 on_status=None, on_quit=None):
+        self.tip = tip
+        self.on_open = on_open
+        self.on_toggle = on_toggle
+        self.on_status = on_status
+        self.on_quit = on_quit
+        self.hwnd = None
+        self.hicon_ok = None
+        self.hicon_paused = None
+        self.paused = False
+        self.added = False
+        self.cls = "TypeCountTrayWnd"
+        self._proc = WNDPROC(self._wndproc)   # 必须留引用，回收就崩
+
+    # ---- 图标
+    def _load_icons(self):
+        d = assets_dir()
+        ok = os.path.join(d, "typecount.ico")
+        paused = os.path.join(d, "typecount_paused.ico")
+        self.hicon_ok = user32.LoadImageW(None, ok, IMAGE_ICON, 0, 0,
+                                          LR_LOADFROMFILE | LR_DEFAULTSIZE)
+        self.hicon_paused = user32.LoadImageW(None, paused, IMAGE_ICON, 0, 0,
+                                              LR_LOADFROMFILE | LR_DEFAULTSIZE)
+        if not self.hicon_ok:
+            self.hicon_ok = user32.LoadIconW(None, ctypes.c_void_p(IDI_APPLICATION))
+        if not self.hicon_paused:
+            self.hicon_paused = self.hicon_ok
+
+    def _nid(self):
+        nid = NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+        nid.hWnd = self.hwnd
+        nid.uID = 1
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+        nid.uCallbackMessage = WM_TRAY
+        nid.hIcon = self.hicon_paused if self.paused else self.hicon_ok
+        nid.szTip = self.tip if not self.paused else self.tip + "（已暂停）"
+        return nid
+
+    # ---- 生命周期
+    def start(self):
+        try:
+            hinst = kernel32.GetModuleHandleW(None)
+            wc = WNDCLASSW()
+            wc.lpfnWndProc = self._proc
+            wc.hInstance = hinst
+            wc.lpszClassName = self.cls
+            user32.RegisterClassW(ctypes.byref(wc))   # 已注册过就会失败，忽略
+            self.hwnd = user32.CreateWindowExW(0, self.cls, "TypeCount", 0, 0, 0, 0, 0,
+                                               ctypes.c_void_p(HWND_MESSAGE), None,
+                                               hinst, None)
+            if not self.hwnd:
+                log_error("tray window create failed, err=%d" % ctypes.get_last_error())
+                return False
+            self._load_icons()
+            nid = self._nid()
+            ctypes.set_last_error(0)
+            if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
+                log_error("Shell_NotifyIcon(NIM_ADD) failed, err=%d"
+                          % ctypes.get_last_error())
+                user32.DestroyWindow(self.hwnd)
+                self.hwnd = None
+                return False
+            self.added = True
+            return True
+        except Exception:
+            log_error()
+            return False
+
+    def set_paused(self, paused):
+        self.paused = bool(paused)
+        if not self.added:
+            return False
+        nid = self._nid()
+        return bool(shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid)))
+
+    def stop(self):
+        """删图标 + 销毁窗口，可重复调用。"""
+        if self.added:
+            try:
+                nid = self._nid()
+                shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
+            except Exception:
+                log_error()
+            self.added = False
+        if self.hwnd:
+            try:
+                user32.DestroyWindow(self.hwnd)
+            except Exception:
+                log_error()
+            self.hwnd = None
+
+    # ---- 菜单
+    def _menu(self):
+        h = user32.CreatePopupMenu()
+        user32.AppendMenuW(h, MF_STRING, self.MENU_OPEN, "打开主界面")
+        user32.AppendMenuW(h, MF_SEPARATOR, 0, None)
+        label = "恢复监听" if self.paused else "暂停监听"
+        user32.AppendMenuW(h, MF_STRING, self.MENU_TOGGLE, label)
+        user32.AppendMenuW(h, MF_STRING, self.MENU_STATUS, "查看当前监听状态")
+        user32.AppendMenuW(h, MF_SEPARATOR, 0, None)
+        user32.AppendMenuW(h, MF_STRING, self.MENU_QUIT, "退出程序")
+        return h
+
+    def _wndproc(self, hwnd, msg, wparam, lparam):
+        try:
+            if msg == WM_TRAY:
+                evt = int(lparam) & 0xFFFF
+                if evt == WM_LBUTTONDBLCLK:
+                    if self.on_open:
+                        self.on_open()
+                elif evt == WM_RBUTTONUP:
+                    self._show_menu()
+            elif msg == 0x0010:      # WM_CLOSE
+                return 0
+        except Exception:
+            log_error()
+        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def _show_menu(self):
+        h = self._menu()
+        pt = wt.POINT()
+        user32.GetCursorPos(ctypes.byref(pt))
+        user32.SetForegroundWindow(self.hwnd)     # 不设前台，菜单点一下就消失
+        cmd = user32.TrackPopupMenu(h, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                                    pt.x, pt.y, 0, self.hwnd, None)
+        user32.PostMessageW(self.hwnd, WM_NULL, 0, 0)
+        user32.DestroyMenu(h)
+        if cmd == self.MENU_OPEN and self.on_open:
+            self.on_open()
+        elif cmd == self.MENU_TOGGLE and self.on_toggle:
+            self.on_toggle()
+        elif cmd == self.MENU_STATUS and self.on_status:
+            self.on_status()
+        elif cmd == self.MENU_QUIT and self.on_quit:
+            self.on_quit()
+        return cmd
+
+
+def show_status_box(text):
+    """托盘「查看当前监听状态」，用户主动点的，不算打扰。"""
+    threading.Thread(target=lambda: user32.MessageBoxW(None, text, "打字统计", 0x40),
+                     daemon=True).start()
+
+
 # ---------------------------------------------------------------- 主循环
 
 def stable_tag(s):
@@ -767,8 +1115,18 @@ def single_instance_guard():
     return h
 
 
-def start_hook():
-    """低层键盘钩必须装在有消息循环的那个线程里，所以在 pump 线程内安装。"""
+PUMP_TID = [0]
+PUMP_THREAD = [None]
+TRAY = [None]
+
+
+def start_hook(before_loop=None):
+    """低层键盘钩必须装在有消息循环的那个线程里，所以在 pump 线程内安装。
+
+    before_loop() 在消息循环开始前、同一个线程里被调用（托盘窗口就建在这儿），
+    返回 False 表示这一步失败，整个线程收摊。
+    退出时先解钩再销毁托盘窗口，不留残留。
+    """
     ready = threading.Event()
     ok = [False]
 
@@ -781,29 +1139,64 @@ def start_hook():
             HOOK_ERR[0] = ctypes.get_last_error()
             ready.set()
             return
-        ok[0] = True
-        ready.set()
-        msg = wt.MSG()
-        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-            user32.TranslateMessage(ctypes.byref(msg))
-            user32.DispatchMessageW(ctypes.byref(msg))
+        PUMP_TID[0] = kernel32.GetCurrentThreadId()
+        try:
+            if before_loop is not None and not before_loop():
+                HOOK_ERR[0] = -1
+                ready.set()
+                return
+            ok[0] = True
+            ready.set()
+            msg = wt.MSG()
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            # 顺序不能反：先摘钩子，再拆托盘，最后把线程号清掉
+            try:
+                if HOOK_HANDLE[0]:
+                    user32.UnhookWindowsHookEx(HOOK_HANDLE[0])
+                    HOOK_HANDLE[0] = None
+            except Exception:
+                log_error()
+            try:
+                if TRAY[0]:
+                    TRAY[0].stop()
+            except Exception:
+                log_error()
+            PUMP_TID[0] = 0
 
-    threading.Thread(target=pump, daemon=True).start()
+    th = threading.Thread(target=pump, daemon=True, name="hooked-pump")
+    PUMP_THREAD[0] = th
+    th.start()
     ready.wait(3.0)
     return ok[0]
 
 
+def stop_hook(timeout=3.0):
+    """让 pump 线程退出消息循环并解钩。可重复调用。"""
+    if PUMP_TID[0]:
+        user32.PostThreadMessageW(PUMP_TID[0], WM_QUIT, 0, 0)
+    th = PUMP_THREAD[0]
+    if th is not None and th.is_alive():
+        th.join(timeout)
+    return not (th is not None and th.is_alive())
+
+
 def run_daemon():
+    """无界面模式：只有钩子和落盘，没有托盘。托盘起不来时的安全退路。"""
     store = Store()
+    LISTENER.set(ST_INIT)
     if not start_hook():
-        log_error("键盘钩子安装失败，Win32 错误码 %d（可能被杀软/权限拦截）" % HOOK_ERR[0])
-        return
+        LISTENER.error("钩子安装失败，Win32 错误码 %d" % HOOK_ERR[0])
+        return 1
+    LISTENER.set(ST_LISTEN)
     _write_pid()
     import atexit
     atexit.register(_remove_pid)
     prev = time.time()
     try:
-        while True:
+        while LISTENER.get() != ST_QUIT:
             time.sleep(FLUSH_SEC)
             now = time.time()
             typed, last_ts = flush_once(store)
@@ -816,6 +1209,8 @@ def run_daemon():
             _maybe_report(store)
     finally:
         _remove_pid()
+        stop_hook()
+    return 0
 
 
 _last_check = [0.0]
@@ -836,6 +1231,356 @@ def _maybe_report(store):
     # 注意：这里不再预先把 report_shown 置 True。
     # 标记由窗口显示成功的回调负责，弹窗失败就保持 False，冷却后可重试。
     show_report_async(store)
+
+
+# ---------------------------------------------------------------- 托盘 + 主界面
+
+STATUS_COLORS = {
+    ST_LISTEN: ("#1f9d55", "#e8f7ee"),
+    ST_PAUSED: ("#c26a00", "#fff4e2"),
+    ST_INIT: ("#6b7280", "#f1f3f7"),
+    ST_ERROR: ("#c62828", "#fdeaea"),
+    ST_QUIT: ("#6b7280", "#f1f3f7"),
+}
+
+
+def report_due(store):
+    now = dt.datetime.now()
+    with store.lock:
+        day = store.day()
+        if now.hour < REPORT_HOUR or day.get("report_shown") or day["keys"] <= 0:
+            return False
+    return True
+
+
+class App(object):
+    """托盘 + 主界面 + 后台统计的总装。
+
+    线程分工：
+      - 主线程：Tk，主界面和统计卡片都在这里，不碰钩子；
+      - pump 线程：键盘钩子 + 托盘窗口 + Win32 消息循环（托盘菜单回调也在这）；
+      - flusher 线程：每 5 秒把内存增量落盘。
+    托盘回调只改状态和往队列里塞命令，绝不碰 Tk；界面刷新全在主线程 tick 里做。
+    """
+
+    TICK_MS = 200
+
+    def __init__(self):
+        self.store = Store()
+        self.root = None
+        self.tray = None
+        self.q = queue.Queue()
+        self.quitting = False
+        self.flush_stop = threading.Event()
+        self.flusher = None
+        self.status_label = None
+        self.big_label = None
+        self.sub_label = None
+        self.toggle_btn = None
+        self._shown_state = None
+
+    # ---------- 组装
+    def start(self):
+        LISTENER.set(ST_INIT)
+
+        self.tray = Tray(on_open=lambda: self.q.put("open"),
+                         on_toggle=self.toggle_from_tray,
+                         on_status=lambda: show_status_box(self.status_text()),
+                         on_quit=lambda: self.q.put("quit"))
+        TRAY[0] = self.tray
+
+        if not start_hook(before_loop=self.tray.start):
+            # 钩子或托盘没起来：绝不留半启动状态
+            LISTENER.error("托盘或钩子初始化失败，错误码 %s" % HOOK_ERR[0])
+            user32.MessageBoxW(
+                None,
+                "打字统计启动失败：托盘或键盘钩子没能初始化。\n\n"
+                "程序会安全退出，不会留下后台监听。\n"
+                "想只用后台统计、不要托盘，可以用 --headless 启动。",
+                "打字统计", 0x10)
+            self.safe_abort()
+            return 2
+
+        LISTENER.set(ST_LISTEN)
+        _write_pid()
+        self.start_flusher()
+
+        # 平时不进 Tk：光托盘 + 钩子大概 12 MB，拉起 Tk 要多背 8 MB 左右。
+        # 真要开界面（双击托盘、手动启动、22 点出报告）才建，建了就一直在。
+        try:
+            if os.environ.get("TYPECOUNT_START_HIDDEN") != "1":
+                self.ensure_ui(show=True)
+            if self.root is not None:
+                # 界面已经建好就直接进 Tk 主循环；留在轮询里窗口会画不出来、变"未响应"
+                self.root.after(self.TICK_MS, self.tick)
+                self.root.mainloop()
+            else:
+                self.run_loops()
+        finally:
+            self.quit(final=False)
+        return 0
+
+    def run_loops(self):
+        """没有界面时跑轻量轮询，需要界面了再交给 Tk 的 mainloop。"""
+        while not self.quitting:
+            if self.idle_tick():
+                self.ensure_ui(show=False)
+                self.root.after(self.TICK_MS, self.tick)
+                self.root.mainloop()
+                return
+        return
+
+    def idle_tick(self, wait=0.2):
+        """返回 True 表示该把 Tk 拉起来了。"""
+        try:
+            cmd = self.q.get(timeout=wait)
+        except queue.Empty:
+            cmd = None
+        while cmd is not None:
+            if cmd == "quit":
+                self.quit()
+                return False
+            if cmd == "open":
+                return True
+            if cmd == "refresh":
+                pass          # 没有界面，状态就在托盘提示里，刷新图标即可
+            try:
+                cmd = self.q.get_nowait()
+            except queue.Empty:
+                cmd = None
+        if report_due(self.store) and not REPORT_BUSY[0] \
+                and time.monotonic() >= REPORT_RETRY_AT[0]:
+            return True       # 到点该弹卡片了
+        return False
+
+    def ensure_ui(self, show=False):
+        import tkinter as tk
+        if self.root is not None:
+            if show:
+                self.show()
+            return self.root
+        self.root = tk.Tk()
+        self.root.title("打字统计")
+        self.root.resizable(False, False)
+        self.root.protocol("WM_DELETE_WINDOW", self.hide)
+        self._build()
+        self.root.withdraw()
+        if show:
+            self.show()
+        return self.root
+
+    def safe_abort(self):
+        """半启动时的兜底收尾，重复调用无副作用。"""
+        LISTENER.set(ST_QUIT)
+        self.flush_stop.set()
+        stop_hook()
+        _remove_pid()
+        try:
+            if self.root is not None:
+                self.root.destroy()
+        except Exception:
+            pass
+        self.quitting = True
+
+    # ---------- 界面
+    def _build(self):
+        import tkinter as tk
+        bg, card, ink, sub = "#f4f6fa", "#ffffff", "#101216", "#7c828c"
+        self.root.configure(bg=bg)
+        wrap = tk.Frame(self.root, bg=card, padx=22, pady=18)
+        wrap.pack(fill="both", expand=True, padx=10, pady=10)
+
+        tk.Label(wrap, text="打字统计", bg=card, fg=ink,
+                 font=(FONT, 14, "bold")).pack(anchor="w")
+        self.status_label = tk.Label(wrap, text="初始化中", bg=card, fg=ink,
+                                     font=(FONT, 11))
+        self.status_label.pack(anchor="w", pady=(10, 2))
+        self.big_label = tk.Label(wrap, text="0", bg=card, fg=ink,
+                                  font=(FONT, 30, "bold"))
+        self.big_label.pack(anchor="w")
+        self.sub_label = tk.Label(wrap, text="次按键", bg=card, fg=sub,
+                                  font=(FONT, 9))
+        self.sub_label.pack(anchor="w")
+
+        row = tk.Frame(wrap, bg=card)
+        row.pack(fill="x", pady=(14, 0))
+        self.toggle_btn = tk.Button(row, text="暂停监听", command=self.toggle,
+                                    font=(FONT, 9), relief="flat", bd=0,
+                                    bg="#eef2f9", fg=ink, padx=14, pady=6,
+                                    activebackground="#e2e8f4")
+        self.toggle_btn.pack(side="left")
+        tk.Button(row, text="查看今天", command=self.show_report,
+                  font=(FONT, 9), relief="flat", bd=0, bg="#eef2f9", fg=ink,
+                  padx=14, pady=6, activebackground="#e2e8f4").pack(side="left", padx=8)
+        tk.Button(row, text="退出", command=lambda: self.q.put("quit"),
+                  font=(FONT, 9), relief="flat", bd=0, bg="#fdeaea", fg="#c62828",
+                  padx=14, pady=6, activebackground="#fbdcdc").pack(side="left")
+
+        tk.Label(wrap, text="关掉这个窗口只是收进托盘，统计继续跑",
+                 bg=card, fg=sub, font=(FONT, 8)).pack(anchor="w", pady=(14, 0))
+        self.refresh()
+
+    def hide(self):
+        if self.root is None:
+            return
+        try:
+            self.root.withdraw()
+        except Exception:
+            log_error()
+
+    def show(self):
+        if self.root is None:
+            return
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.attributes("-topmost", True)
+            self.root.after(300, lambda: self.root.attributes("-topmost", False))
+        except Exception:
+            log_error()
+        self.refresh()
+
+    def status_text(self):
+        state, dropped, seen = LISTENER.snapshot()
+        text = ST_TEXT.get(state, state)
+        if state == ST_PAUSED:
+            text += "，暂停期间已忽略 %d 次按键（不算丢失）" % dropped
+        return "当前状态：%s" % text
+
+    def refresh(self):
+        state = LISTENER.get()
+        fg, _bg = STATUS_COLORS.get(state, ("#101216", "#ffffff"))
+        label = {"● " + ST_TEXT.get(state, state)}
+        if self.status_label is not None:
+            self.status_label.configure(text="● " + ST_TEXT.get(state, state), fg=fg)
+        with self.store.lock:
+            day = self.store.day()
+            keys, back = day["keys"], day["backspace"]
+        if self.big_label is not None:
+            self.big_label.configure(text="%d" % keys)
+            self.sub_label.configure(text="次按键 · 删除 %d 次" % back)
+        if self.toggle_btn is not None:
+            paused = state == ST_PAUSED
+            self.toggle_btn.configure(text="恢复监听" if paused else "暂停监听",
+                                      bg="#fff4e2" if paused else "#eef2f9")
+        self._shown_state = state
+        return label
+
+    # ---------- 状态切换
+    def toggle(self):
+        if LISTENER.get() == ST_PAUSED:
+            LISTENER.resume()
+        else:
+            LISTENER.pause()
+        self.after_state_change()
+
+    def toggle_from_tray(self):
+        """托盘线程里调用：只改状态和图标，界面刷新交给 tick。"""
+        if LISTENER.get() == ST_PAUSED:
+            LISTENER.resume()
+        else:
+            LISTENER.pause()
+        if self.tray is not None:
+            self.tray.set_paused(LISTENER.get() == ST_PAUSED)
+        self.q.put("refresh")
+
+    def after_state_change(self):
+        if self.tray is not None:
+            self.tray.set_paused(LISTENER.get() == ST_PAUSED)
+        self.refresh()
+
+    # ---------- 报告
+    def show_report(self):
+        try:
+            render_report(self.store, parent=self.root)
+        except Exception:
+            log_error("report window failed (from main window)")
+
+    def maybe_auto_report(self):
+        if REPORT_BUSY[0] or time.monotonic() < REPORT_RETRY_AT[0]:
+            return
+        if not report_due(self.store):
+            return
+        REPORT_BUSY[0] = True
+        try:
+            render_report(self.store,
+                          on_ready=lambda: _mark_shown(self.store, today_key()),
+                          parent=self.root)
+        except Exception:
+            log_error("auto report failed")
+            REPORT_RETRY_AT[0] = time.monotonic() + 300.0
+            _unmark_shown(self.store, today_key())
+        finally:
+            REPORT_BUSY[0] = False
+
+    # ---------- 主循环
+    def tick(self):
+        if self.quitting:
+            return
+        try:
+            while True:
+                cmd = self.q.get_nowait()
+                if cmd == "open":
+                    self.show()
+                elif cmd == "refresh":
+                    self.refresh()
+                elif cmd == "quit":
+                    self.quit()
+                    return
+        except queue.Empty:
+            pass
+        if LISTENER.get() != self._shown_state:
+            self.refresh()
+        try:
+            self.maybe_auto_report()
+        except Exception:
+            log_error()
+        self.root.after(self.TICK_MS, self.tick)
+
+    # ---------- 落盘线程
+    def start_flusher(self):
+        def loop():
+            prev = time.time()
+            while not self.flush_stop.wait(FLUSH_SEC):
+                now = time.time()
+                typed, last_ts = flush_once(self.store)
+                if typed and last_ts:
+                    span = min(max(0.0, last_ts - prev), FLUSH_SEC)
+                    with self.store.lock:
+                        self.store.day()["active_seconds"] += span
+                        self.store.save()
+                prev = now
+        self.flusher = threading.Thread(target=loop, daemon=True, name="flusher")
+        self.flusher.start()
+
+    # ---------- 退出
+    def quit(self, final=True):
+        if self.quitting:
+            return
+        self.quitting = True
+        LISTENER.set(ST_QUIT)
+        self.flush_stop.set()
+        if self.flusher is not None and self.flusher.is_alive():
+            self.flusher.join(3.0)
+        try:
+            flush_once(self.store)          # 最后一段没落盘的数据写进去
+        except Exception:
+            log_error()
+        _remove_pid()
+        stop_hook()                          # 解钩 + 删托盘图标，都在 pump 线程 finally 里
+        if final and self.root is not None:
+            try:
+                self.root.quit()
+                self.root.destroy()
+            except Exception:
+                pass
+
+
+def run_app():
+    if not single_instance_guard():
+        return 0
+    app = App()
+    return app.start()
 
 
 def install_startup():
@@ -891,10 +1636,14 @@ def main():
     if "--install" in args:
         print(install_startup())
         return
+    if "--headless" in args:
+        # 只有钩子和落盘，没有托盘和界面；托盘起不来时的退路
+        if not single_instance_guard():
+            return
+        sys.exit(run_daemon())
 
-    if not single_instance_guard():
-        return
-    run_daemon()
+    # 默认：托盘 + 主界面，关窗收进托盘，后台继续统计
+    sys.exit(run_app())
 
 
 if __name__ == "__main__":

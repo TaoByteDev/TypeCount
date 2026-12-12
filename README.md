@@ -2,36 +2,39 @@
 
 Windows 下的小工具：后台静默记录今天按了多少键（中英文、数字、标点、表情面板全算），每晚 **22:00** 弹一张卡片告诉你今天打了多少。只计数，不记录你打了什么。
 
-当前版本 **v1.2.1**：界面重做后的画布按钮点击区、光标与悬停补全，修掉画布按钮关窗崩溃；新增整套界面测试，并附 v1.1.2 与 v1.2.0 的一小时内存/CPU 对比。
+当前版本 **v1.3.0**：加了系统托盘和主界面，可以随时暂停/恢复监听，界面上写清当前是「正在监听 / 已暂停 / 初始化中 / 监听异常 / 正在退出」。平时不进 Tk，托盘常驻约 14 MB，打开界面才涨到 20 MB 左右。
 
 ## 它做什么
 
 - 全局监听按键次数，每 5 秒批量落盘一次
 - 记四类数据：按键总数、退格数、活跃时长、每小时分布、前台程序分布
 - 22:00 自动弹窗：今天总量、与昨天对比、最忙时段、24 小时柱状图、主要在哪个程序里打的；配色跟随系统明暗
-- 关掉弹窗当天不再打扰；没打字的日子不弹
+- 托盘图标右键可暂停/恢复监听、查看状态、打开主界面、退出；左键双击打开主界面
+- 关掉主窗口只是收进托盘，统计继续跑；只有托盘「退出程序」才真正结束
+- 暂停期间按的键不算数，也不清空、不删历史；暂停了多少次单独计数（`dropped`），跟「丢数据」区分开
 
 ## 怎么用
 
 | 想做什么 | 双击 |
 | --- | --- |
-| 立刻看今天的统计 | `看今天统计.vbs` |
+| 打开主界面 / 托盘常驻 | `启动后台统计.vbs` |
+| 立刻看今天的统计卡片 | `看今天统计.vbs` |
 | 停止后台统计 | `关闭后台统计.bat` |
-| 重新拉起后台统计 | `启动后台统计.vbs` |
 
-开机自启：`python typecount.py --install`，会在启动文件夹放一个指向 `wscript.exe + 启动后台统计.vbs` 的快捷方式，删掉即恢复。
+开机自启：`python typecount.py --install`，会在启动文件夹放一个指向 `wscript.exe + 启动后台统计.vbs` 的快捷方式，删掉即恢复。自启时带 `TYPECOUNT_START_HIDDEN=1`，只出托盘图标，不弹窗抢焦点。
 
 命令行：
 
 ```bat
-pythonw typecount.py            :: 后台常驻
-pythonw typecount.py --report   :: 立刻看今天
-python  typecount.py --stats    :: 终端打印今天数字
-python  typecount.py --install   :: 装开机自启
-python  typecount.py --version   :: 看版本
+pythonw typecount.py             :: 托盘 + 主界面（默认）
+pythonw typecount.py --headless   :: 只有后台计数，没有托盘和界面
+pythonw typecount.py --report    :: 立刻看今天
+python  typecount.py --stats     :: 终端打印今天数字
+python  typecount.py --install    :: 装开机自启
+python  typecount.py --version    :: 看版本
 ```
 
-环境变量：`TYPECOUNT_DIR` 改数据目录，`TYPECOUNT_REPORT_HOUR` 改汇报时间（默认 22），`TYPECOUNT_THEME` 定界面明暗（`light` / `dark` / `auto`，默认跟随系统）。
+环境变量：`TYPECOUNT_DIR` 改数据目录，`TYPECOUNT_REPORT_HOUR` 改汇报时间（默认 22），`TYPECOUNT_THEME` 定卡片明暗（`light` / `dark` / `auto`，默认跟随系统）。
 
 ## 数据与隐私
 
@@ -44,15 +47,37 @@ python  typecount.py --version   :: 看版本
 
 ```
 typecount.py              主程序（单文件，无第三方依赖）
-启动后台统计.vbs          静默拉起后台（开机自启指向它）
+assets/typecount.ico      托盘图标：正常态
+assets/typecount_paused.ico  托盘图标：暂停态
+启动后台统计.vbs          静默拉起托盘版（开机自启指向它）
 看今天统计.vbs            立刻弹统计卡片
 关闭后台统计.bat          按 pid 精确停止，不误杀其他 Python 程序
-docs/开发历程.md          需求、架构、踩坑记录、v1.1 ~ v1.2.1 修改与测试
+tools/make_icons.py       离线生成上面两个 ico（开发时跑一次，运行时不依赖 Pillow）
+docs/开发历程.md          需求、架构、踩坑记录、v1.1 ~ v1.3.0 修改与测试
 docs/送审须知.md          给审查方的导读
 docs/效果预览.png         22:00 弹窗实拍
 tests/concurrency_test.py 11 个用例：并发丢数 + 报告五条失败/恢复路径
 tests/ui_test.py          10 条界面断言：按钮点击区、复制与回弹、悬停、明暗主题、0/1/4 条应用布局
+tests/tray_test.py        15 条断言：状态机、暂停不计数、并发暂停账目闭合、真托盘、托盘失败、
+                          钩子启停、界面文字状态、关窗只隐藏、反复开关不重复装钩、数据完整性
 ```
+
+## 依赖
+
+零第三方运行时依赖。托盘是 ctypes 直接调 `shell32!Shell_NotifyIconW`，没有用 pystray（那要额外带 Pillow，多几 MB，还要写依赖说明）。图标是预生成的两个 `.ico`，运行时用 `LoadImageW` 加载。
+
+`tools/make_icons.py` 需要 Pillow，但只在开发机生成图标时用一次，成品不引用它。
+
+## 内存
+
+同一台机器、Python 3.13、`pythonw` 冷启动稳定后：
+
+| 形态 | 私有内存 | 工作集 |
+| --- | --- | --- |
+| 只有托盘 + 钩子（`--headless` 或自启隐藏） | 14.3 MB | 25.9 MB |
+| 同上 + 主界面已打开 | 20.6 MB | 43.5 MB |
+
+打开界面多出来的约 6 MB 是 Tk/Tcl 本体，关掉窗口也只隐藏不销毁，所以不会退回 14 MB——除非退出重开。想要更小只能改用原生小程序，本机没有可用编译器。
 
 ## 已知局限
 
@@ -60,12 +85,14 @@ tests/ui_test.py          10 条界面断言：按钮点击区、复制与回弹
 - 表情面板按操作次数计（打开、翻页、确认各算一次）
 - 依赖 Python 3 + tkinter（本机 3.13.16），没打包成 exe
 - 活跃时长按 5 秒窗口近似，单段误差上限 5 秒
+- 首次运行托盘图标可能被 Win11 收进「^」溢出区，拖到任务栏即可常驻
 
 ## 测试
 
 ```bat
 python tests/concurrency_test.py
 python tests/ui_test.py
+python tests/tray_test.py
 ```
 
-预期输出 ALL EXPECTED、退出码 0：旧写法注入交错稳定丢一万多次、新写法零丢失、报告线程起不来/窗口内部异常/Tk 回调异常都复位忙标志并进冷却、冷却后能恢复。
+三个都预期输出 `RESULT: ALL EXPECTED`、退出码 0。

@@ -24,6 +24,7 @@ If py = "" Then
 End If
 
 cmd = """" & py & """ """ & scriptPath & """"
+sh.Environment("PROCESS")("TYPECOUNT_START_HIDDEN") = "1"
 sh.Run cmd, 0, False
 
 Function FindPythonW()
