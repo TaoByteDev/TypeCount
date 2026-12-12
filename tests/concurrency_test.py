@@ -236,6 +236,80 @@ def test_hidden_window_ok():
     return store.day()["report_shown"], tc.REPORT_BUSY[0]
 
 
+def test_start_failure():
+    """Thread.start() 抛异常：忙标志必须复位、冷却生效、之后还能再弹。"""
+    store = _fresh_store()
+    orig_thread = tc.threading.Thread
+
+    class BadThread(object):
+        def __init__(self, *a, **k):
+            pass
+
+        def start(self):
+            raise RuntimeError("simulated thread start failure")
+
+    tc.threading.Thread = BadThread
+    try:
+        started = tc.show_report_async(store, mark_on_ready=True)
+    finally:
+        tc.threading.Thread = orig_thread
+
+    busy = tc.REPORT_BUSY[0]
+    cooldown = tc.REPORT_RETRY_AT[0] - time.monotonic()
+
+    # 冷却期内 _maybe_report 不该再尝试
+    tc._last_check[0] = 0.0
+    tc.REPORT_HOUR = 0
+    blocked = tc.REPORT_BUSY[0]
+    tc._maybe_report(store)
+    still_blocked = (tc.REPORT_BUSY[0] is False and
+                     store.day()["report_shown"] is False)
+
+    # 冷却过了、线程能起了，必须还能弹（这里用假渲染，不开真窗口）
+    orig_render = tc.render_report
+
+    def fake(store_, date_key=None, on_ready=None):
+        if on_ready:
+            on_ready()
+        return True
+
+    tc.render_report = fake
+    tc.REPORT_RETRY_AT[0] = 0.0
+    try:
+        again = tc.show_report_async(store, mark_on_ready=True)
+        _wait_idle()
+    finally:
+        tc.render_report = orig_render
+    shown_after_retry = store.day()["report_shown"]
+
+    return started, busy, cooldown, blocked, still_blocked, again, shown_after_retry
+
+
+def test_callback_exception():
+    """真的走 root.report_callback_exception：Tk 回调里抛异常。
+
+    不复用 _mark_shown 抛异常那条路径——这里让窗口立起来之后，
+    由 after 定时回调主动抛 ZeroDivisionError，看钩子能否收住并上抛。
+    """
+    import tkinter
+    store = _fresh_store()
+    orig_loop = tkinter.Misc.mainloop
+
+    def loop_with_bad_callback(self, n=0):
+        self.after(80, lambda: 1 / 0)
+        return orig_loop(self, n)
+
+    tkinter.Misc.mainloop = loop_with_bad_callback
+    try:
+        started = tc.show_report_async(store, mark_on_ready=True)
+        _wait_idle()
+    finally:
+        tkinter.Misc.mainloop = orig_loop
+
+    return (started, store.day()["report_shown"],
+            tc.REPORT_RETRY_AT[0] - time.monotonic(), tc.REPORT_BUSY[0])
+
+
 def main():
     n1, rounds1 = 40000, 5
     lost = sum(n1 - run_naive(n1, False) for _ in range(rounds1))
@@ -268,11 +342,24 @@ def main():
     print("[8] real-window-ok : report_shown=%s (want True) busy=%s (want False)"
           % (shown5, busy5))
 
+    s6, b6, cd6, blk6, still6, again6, shown6 = test_start_failure()
+    print("[9] start-failure  : started=%s (want False) busy=%s (want False) "
+          "cooldown=%.0fs (want ~300)" % (s6, b6, cd6))
+    print("[10] retry-after-fail: again=%s (want True) report_shown=%s (want True) "
+          "still-blocked=%s" % (again6, shown6, still6))
+    s7, shown7, cd7, busy7 = test_callback_exception()
+    print("[11] tk-callback-exc: started=%s report_shown=%s (want False) "
+          "cooldown=%.0fs (want ~300) busy=%s" % (s7, shown7, cd7, busy7))
+
     ok_all = (lost2 > 0 and got3 == n3 and f1 is False and f2 is True
               and started is True and shown3 is False and 250 < cd3 < 320
               and busy3 is False
               and shown4 is False and 250 < cd4 < 320
-              and shown5 is True and busy5 is False)
+              and shown5 is True and busy5 is False
+              and s6 is False and b6 is False and 250 < cd6 < 320 and blk6 is False
+              and again6 is True and shown6 is True and still6 is True
+              and s7 is True and shown7 is False and 250 < cd7 < 320
+              and busy7 is False)
     print("RESULT:", "ALL EXPECTED" if ok_all else "CHECK FAILED")
     return 0 if ok_all else 1
 

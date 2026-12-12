@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-打字统计 TypeCount  v1.1.1
+打字统计 TypeCount  v1.1.2
 ----------------
 后台静默监听全局按键（中文、英文、数字、符号、表情面板全都算），
 每 5 秒把增量落盘，每晚 22:00 弹出「今天打了多少」。
@@ -24,7 +24,7 @@ import threading
 import time
 import traceback
 
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 
 REPORT_HOUR = int(os.environ.get("TYPECOUNT_REPORT_HOUR", "22"))
 FLUSH_SEC = 5.0
@@ -602,7 +602,8 @@ def show_report_async(store, date_key=None, mark_on_ready=True):
     成功显示 → 回调里把 report_shown 落成 True；
     中途抛异常（含窗口内部异常，render_report 会一路抛上来）
     → 撤回标记、记日志、冷却 5 分钟后再试，
-      避免"标记了但其实没弹出来，当天就再也不弹"。
+      避免"标记了但其实没弹出来，当天就再也不弹"；
+    连线程都没起来 → 复位忙标志 + 冷却，不能让报告功能永久卡死。
     """
     if REPORT_BUSY[0]:
         return False
@@ -626,7 +627,17 @@ def show_report_async(store, date_key=None, mark_on_ready=True):
         finally:
             REPORT_BUSY[0] = False
 
-    threading.Thread(target=run, daemon=True).start()
+    # 线程起不来的话 run() 一次都不会跑，里面的 finally 也就不执行，
+    # 光靠 finally 复位 REPORT_BUSY 会留下永久 True，报告从此再也不弹。
+    # 所以 start() 本身也要兜一层。
+    try:
+        threading.Thread(target=run, daemon=True).start()
+    except Exception as e:
+        REPORT_BUSY[0] = False
+        log_error("report thread failed to start (%s: %s), retry in 300s"
+                  % (type(e).__name__, e))
+        REPORT_RETRY_AT[0] = time.monotonic() + 300.0
+        return False
     return True
 
 
