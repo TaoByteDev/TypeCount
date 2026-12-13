@@ -232,6 +232,27 @@ def read_log():
 
 
 if real_pid:
+    # 身份读不出来（命令行读取失败）：必须当「无法判断」，保留 pid 文件并返回非零
+    orig_cmd = tc._process_cmdline
+    tc._process_cmdline = lambda p: None
+    rc = tc.stop_daemon()
+    tc._process_cmdline = orig_cmd
+    check("身份无法判断→rc=1", rc == 1, "rc=%d" % rc)
+    check("身份无法判断保留pid文件", os.path.exists(tc.PID_FILE))
+    check("身份无法判断进程仍在", tc._process_created_epoch(real_pid) is not None)
+    check("身份无法判断写日志", "无法确认" in read_log())
+
+    # 创建时间对不上（pid 复用）：确认不是我们，清掉过期记录、不动进程
+    with open(tc.PID_FILE, "w", encoding="ascii") as f:
+        f.write("%d\n%d" % (real_pid, int(tc._process_created_epoch(real_pid)) - 600))
+    rc = tc.stop_daemon()
+    check("pid复用→rc=0", rc == 0, "rc=%d" % rc)
+    check("pid复用清pid文件", not os.path.exists(tc.PID_FILE))
+    check("pid复用进程仍在", tc._process_created_epoch(real_pid) is not None)
+    # 把正确记录写回去，后续用例继续用这个进程
+    with open(tc.PID_FILE, "w", encoding="ascii") as f:
+        f.write("%d\n%d" % (real_pid, int(tc._process_created_epoch(real_pid))))
+
     # TerminateProcess 失败
     orig = tc._terminate
     tc._terminate = lambda h: (False, 5)
@@ -327,9 +348,11 @@ if real_pid:
         check("进程已退出→rc=0", rc == 0, "rc=%d" % rc)
         check("进程已退出清pid文件", not os.path.exists(tc.PID_FILE))
 
-# ------------------------------------------------ ACL：三方可读 + 无继承
+# ------------------------------------------------ ACL：逐条核对每个账户
 print("== ACL 已存在文件 ==")
 if os.name == "nt":
+    import re
+
     acl_dir = os.path.join(BASE, "acl_case")
     shutil.rmtree(acl_dir, ignore_errors=True)
     os.makedirs(acl_dir)
@@ -340,36 +363,55 @@ if os.name == "nt":
     check("harden 返回成功", ok is True)
     icacls = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
                           "System32", "icacls.exe")
-    sid = tc._current_user_sid() or ""
-    user = os.environ.get("USERNAME", "")
-    all_clean = True
-    rights_ok = True
-    detail = []
-    for n in ("stats.json", "error.log", "daemon.pid"):
-        r = subprocess.run([icacls, os.path.join(acl_dir, n)], capture_output=True)
-        out = r.stdout.decode("gbk", "ignore")
-        inherited = [ln.strip() for ln in out.splitlines() if "(I)(" in ln]
-        if inherited:
-            all_clean = False
-        has_me = (bool(sid) and sid.lstrip("*") in out) or (bool(user) and user in out)
-        has_sys = "SYSTEM" in out.upper()
-        has_adm = "Administrators" in out or "ADMINISTRATORS" in out.upper()
-        f_lines = [ln for ln in out.splitlines() if "(F)" in ln]
-        if not (has_me and has_sys and has_adm and len(f_lines) >= 3):
-            rights_ok = False
-        detail.append("%s:inherit=%d me=%s sys=%s adm=%s F=%d"
-                      % (n, len(inherited), has_me, has_sys, has_adm, len(f_lines)))
-    check("已有文件无继承ACE", all_clean, " ".join(detail))
-    check("三方权限都存在", rights_ok, " ".join(detail))
-    # 目录也应是干净的，且三方权限齐全
-    r = subprocess.run([icacls, acl_dir], capture_output=True)
-    dout = r.stdout.decode("gbk", "ignore")
-    dlines = [ln for ln in dout.splitlines() if "(I)(" in ln]
-    check("目录无继承ACE", dlines == [], "left=%d" % len(dlines))
-    d_ok = ((bool(sid) and sid.lstrip("*") in dout) or (bool(user) and user in dout))
-    check("目录三方权限", d_ok and "SYSTEM" in dout.upper()
-          and "ADMINISTRATORS" in dout.upper()
-          and len([ln for ln in dout.splitlines() if "(F)" in ln]) >= 3)
+    sid = (tc._current_user_sid() or "").lstrip("*").lower()
+    user = os.environ.get("USERNAME", "").lower()
+
+    def acl_lines(path):
+        r = subprocess.run([icacls, path], capture_output=True)
+        return r.stdout.decode("gbk", "ignore")
+
+    def parse_aces(text, path):
+        """把 icacls 输出拆成 {账户: 权限}，续行也能对上。"""
+        pairs = {}
+        for line in text.splitlines():
+            s = line.strip()
+            if s.startswith(path):
+                s = s[len(path):].strip()
+            if ":(" not in s:
+                continue
+            left, right = s.rsplit(":(", 1)
+            pairs[left.strip()] = right.rstrip(")").strip()
+        return pairs
+
+    def perms(r):
+        """把 icacls 括号串拆成权限集合，如 "OI)(CI)(F" → {OI, CI, F}。"""
+        return set(re.findall(r"([A-Z]+)\)", "(" + (r or "") + ")"))
+
+    def rights_of(pairs, kind):
+        for prin, r in pairs.items():
+            low = prin.lower()
+            if kind == "user" and ((user and user in low) or (sid and sid in low)):
+                return r
+            if kind == "system" and "system" in low:
+                return r
+            if kind == "admin" and "administrators" in low:
+                return r
+        return None
+
+    targets = [acl_dir] + [os.path.join(acl_dir, n)
+                           for n in ("stats.json", "error.log", "daemon.pid")]
+    for p in targets:
+        text = acl_lines(p)
+        pairs = parse_aces(text, p)
+        name = os.path.basename(p) or "目录"
+        inherited = [ln.strip() for ln in text.splitlines() if "(I)(" in ln]
+        check("%s 无继承ACE" % name, inherited == [], "left=%d" % len(inherited))
+        u = rights_of(pairs, "user")
+        s = rights_of(pairs, "system")
+        a = rights_of(pairs, "admin")
+        check("%s 用户有F" % name, "F" in perms(u), str(u))
+        check("%s SYSTEM有F" % name, "F" in perms(s), str(s))
+        check("%s 管理员有F" % name, "F" in perms(a), str(a))
 else:
     check("ACL 用例仅 Windows", True)
 

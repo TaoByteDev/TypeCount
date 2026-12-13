@@ -365,37 +365,66 @@ def cmdline_is_ours(cmdline):
     return any(_owns_script_token(t) for t in _cmdline_tokens(cmdline))
 
 
-def pid_is_our_daemon(pid, created=None):
-    """这个 pid 现在还是不是我们的统计进程。
+OURS, NOT_OURS, UNKNOWN, GONE = "ours", "not_ours", "unknown", "gone"
 
-    条件：
-    1. 进程还活着；
-    2. 打包版：exe 全路径就是本程序；
-       开发版：进程是 python/pythonw，且命令行里有一个参数指向**本脚本的
-       真实路径**（不是「命令行里出现过 typecount 这个词」）；
-    3. 创建时间与 pid 文件记录相差不超过 2 秒；
-    4. 任何一项读不到（权限不足等）都算「不是」，宁可不杀。
+
+def classify_daemon(pid, created=None):
+    """判断 pid 到底是不是我们的统计进程，返回四种结果之一。
+
+    OURS      —— 确认是我们的
+    NOT_OURS  —— 确认不是（进程名不对、命令行不指向本脚本、创建时间对不上）
+    GONE      —— 确认这个 pid 已经不存在
+    UNKNOWN   —— 读不到信息（权限不足、CIM 失败、系统调用出错），无法判断
+
+    这个区分很重要：只有 GONE 和 NOT_OURS 才能清理残留 pid 文件；
+    UNKNOWN 必须保留记录并报警，不能因为「查不出来」就当「不是」。
     """
     if not pid:
-        return False
-    path = _process_image_path(pid)
-    if not path:
-        return False
+        return GONE
+    ctypes.set_last_error(0)
+    h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        err = ctypes.get_last_error()
+        if err == ERROR_INVALID_PARAMETER:
+            return GONE
+        return UNKNOWN                      # 权限不足或未知错误：不能下结论
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = wt.DWORD(1024)
+        if not kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+            return UNKNOWN
+        path = buf.value or ""
+    except Exception:
+        return UNKNOWN
+    finally:
+        kernel32.CloseHandle(h)
+
     name = os.path.basename(path).lower()
     if name == "typecount.exe":
         # 开发态下跑着任何 typecount.exe 都不是我们；打包态必须是本 exe
         if not (FROZEN and _same_file(path, OUR_EXE)):
-            return False
+            return NOT_OURS
     elif name in ("python.exe", "pythonw.exe"):
-        if not cmdline_is_ours(_process_cmdline(pid)):
-            return False
+        cl = _process_cmdline(pid)
+        if cl is None:
+            return UNKNOWN                  # CIM/PowerShell 读不到命令行
+        if not cmdline_is_ours(cl):
+            return NOT_OURS
     else:
-        return False
+        return NOT_OURS
+
     if created:
         got = _process_created_epoch(pid)
-        if got is None or abs(got - created) > 2.0:
-            return False
-    return True
+        if got is None:
+            return UNKNOWN                  # 拿不到创建时间，无法核对
+        if abs(got - created) > 2.0:
+            return NOT_OURS                 # pid 被复用了
+    return OURS
+
+
+def pid_is_our_daemon(pid, created=None):
+    """兼容旧调用：只有确认是我们的才返回 True。"""
+    return classify_daemon(pid, created) == OURS
 
 
 def _remove_pid():
@@ -2241,14 +2270,27 @@ def stop_daemon(timeout=5.0):
     if not pid:
         print("没有在跑：找不到有效的 pid 记录")
         return 0
-    if not pid_is_our_daemon(pid, created):
-        print("pid %d 现在不是统计进程（可能已退出，或 pid 被别的进程复用了），"
-              "没有动任何进程" % pid)
+    state = classify_daemon(pid, created)
+    if state == GONE:
+        print("pid %d 对应的进程已经不存在，清掉残留的 pid 记录" % pid)
         try:
             os.remove(PID_FILE)
         except OSError:
             pass
         return 0
+    if state == NOT_OURS:
+        print("pid %d 现在被别的进程占用了（不是统计进程），没有动它，清掉过期的 pid 记录"
+              % pid)
+        try:
+            os.remove(PID_FILE)
+        except OSError:
+            pass
+        return 0
+    if state == UNKNOWN:
+        log_error("stop_daemon: 无法确认 pid=%d 的身份（权限不足或读取失败），未动进程" % pid)
+        print("无法确认 pid %d 是不是统计进程（权限不足或读取失败）；没有动任何进程，"
+              "pid 文件保留。可以用任务管理器看一下这个 pid，或稍后重试。" % pid)
+        return 1
     h, err = _open_for_terminate(pid)
     if not h:
         if err == ERROR_INVALID_PARAMETER:
