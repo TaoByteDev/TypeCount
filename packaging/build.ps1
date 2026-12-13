@@ -81,7 +81,17 @@ if ($SkipTests) {
     Push-Location $root
     try {
         foreach ($s in $suites) {
-            $r = Invoke-Child -FilePath $Python -Arguments $s.Args -TimeoutSec $TestTimeoutSec
+            # 构建关卡的 soak_test 必须用独立目录：真实 8 小时长跑正占着 %TEMP%\tc_soak，
+            # 共用目录会互抢单实例锁，还可能把长跑数据搅了。
+            $savedSoakDir = $env:TYPECOUNT_SOAK_DIR
+            if ($s.Name -eq "soak_test") {
+                $env:TYPECOUNT_SOAK_DIR = Join-Path $env:TEMP ("tc_soak_build_" + (Get-Date -Format "yyyyMMdd"))
+            }
+            try {
+                $r = Invoke-Child -FilePath $Python -Arguments $s.Args -TimeoutSec $TestTimeoutSec
+            } finally {
+                $env:TYPECOUNT_SOAK_DIR = $savedSoakDir
+            }
             foreach ($line in ($r.Output -split "`r?`n")) { if ($line) { Add-Content -Path $log -Value ("    " + $line) -Encoding utf8 } }
             if ($r.Error) { foreach ($line in ($r.Error -split "`r?`n")) { if ($line) { Add-Content -Path $log -Value ("  E " + $line) -Encoding utf8 } } }
             $ok = (-not $r.TimedOut) -and ($r.ExitCode -eq 0) -and ($r.Output -match 'ALL EXPECTED')

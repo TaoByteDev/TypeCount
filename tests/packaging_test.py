@@ -200,6 +200,16 @@ def case_quote_arg_keeps_dir_form():
     want = '"/DIR=C:\\a b\\c d"'   # 整段加引号，Inno 实测接受这种形式
     check("quote-arg-dir-form", got == want, "得到 %s" % got)
 
+def case_soak_dir_isolated():
+    """构建关卡里的 soak_test 必须走独立目录，不能跟真实长跑抢 %TEMP%\tc_soak。"""
+    b = open(os.path.join(ROOT, "packaging", "build.ps1"), encoding="utf-8-sig").read()
+    t = open(os.path.join(ROOT, "tests", "soak_test.py"), encoding="utf-8").read()
+    build_ok = "TYPECOUNT_SOAK_DIR" in b and "tc_soak_build_" in b
+    test_ok = 'os.environ.get("TYPECOUNT_SOAK_DIR")' in t
+    check("soak-dir-isolated", build_ok and test_ok,
+          "build设置=%s soak_test支持=%s" % (build_ok, test_ok))
+
+
 def main():
     case_build_bom()
     case_build_tests_gate()
@@ -212,6 +222,7 @@ def main():
     case_build_dryrun_skip()
     case_verify_args_not_pre_quoted()
     case_quote_arg_keeps_dir_form()
+    case_soak_dir_isolated()
 
     failed = [n for n, ok in RESULTS if not ok]
     print("\n共 %d 条，失败 %d 条" % (len(RESULTS), len(failed)))

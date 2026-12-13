@@ -85,7 +85,8 @@ def main():
     ap.add_argument("--csv", default="")
     args = ap.parse_args()
 
-    base = os.path.join(tempfile.gettempdir(), "tc_soak")
+    base = os.environ.get("TYPECOUNT_SOAK_DIR") or os.path.join(tempfile.gettempdir(), "tc_soak")
+    # 允许外部指定数据目录：构建关卡与真实长跑不能共用同一个目录，否则互抢单实例锁
     shutil.rmtree(base, ignore_errors=True)
     os.makedirs(base, exist_ok=True)
     os.environ["TYPECOUNT_DIR"] = base
