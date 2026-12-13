@@ -1,0 +1,45 @@
+TypeCount v1.4.1 —— 真实数据目录「已存在文件」权限实测
+主机：GAY11 / 用户 GAY11\38251
+数据目录：%LOCALAPPDATA%\TypeCount
+时间：2026-12-13 18:2x
+命令：python -c "import typecount as t; t.harden_data_dir()"
+
+================ 收紧前 ================
+
+## stats.json
+C:\Users\38251\AppData\Local\TypeCount\stats.json gay11\CodexSandboxUsers:(I)(RX)
+                                                  NT AUTHORITY\SYSTEM:(I)(F)
+                                                  BUILTIN\Administrators:(I)(F)
+                                                  GAY11\38251:(I)(F)
+
+## daemon.pid
+C:\Users\38251\AppData\Local\TypeCount\daemon.pid gay11\CodexSandboxUsers:(I)(RX)
+                                                  NT AUTHORITY\SYSTEM:(I)(F)
+                                                  BUILTIN\Administrators:(I)(F)
+                                                  GAY11\38251:(I)(F)
+
+（error.log 在本机不存在，首次写错误日志时才创建，因此没有「收紧前」快照。）
+
+================ 收紧后 ================
+
+python -c ... → harden= True
+
+## stats.json
+C:\Users\38251\AppData\Local\TypeCount\stats.json BUILTIN\Administrators:(F)
+                                                  NT AUTHORITY\SYSTEM:(F)
+                                                  GAY11\38251:(F)
+
+## daemon.pid
+C:\Users\38251\AppData\Local\TypeCount\daemon.pid BUILTIN\Administrators:(F)
+                                                  NT AUTHORITY\SYSTEM:(F)
+                                                  GAY11\38251:(F)
+
+================ 结论 ================
+
+1. 收紧前，两个已存在的文件都是四条「继承来的」ACE，其中包含沙箱账户组
+   gay11\CodexSandboxUsers 的只读权限 (I)(RX)；v1.4.0 只处理目录，没动这些文件。
+2. 收紧后，两个文件都变成三条显式 ACE，无任何 (I) 继承项，沙箱组权限消失。
+3. 只有当前用户、SYSTEM、Administrators 有完全控制，其余账户既不能读也不能改。
+4. 新建文件（如 error.log）由目录的 (OI)(CI) ACE 继承同样的三条，不需要单独处理。
+5. 若某一步 icacls 失败，只是那一步不生效，权限停在原样，不会把人锁在目录外面；
+   设 TYPECOUNT_NO_ACL=1 可整体跳过这一步。

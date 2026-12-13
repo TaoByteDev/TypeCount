@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-打字统计 TypeCount  v1.4.0
+打字统计 TypeCount  v1.4.1
 ----------------
 后台静默监听全局按键（中文、英文、数字、符号、表情面板全都算），
 每 5 秒把增量落盘，每晚 22:00 弹出「今天打了多少」。
@@ -17,6 +17,7 @@ import ctypes.wintypes as wt
 import datetime as dt
 import gc
 import json
+import math
 import os
 import queue
 import subprocess
@@ -26,7 +27,7 @@ import threading
 import time
 import traceback
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 
 REPORT_HOUR = int(os.environ.get("TYPECOUNT_REPORT_HOUR", "22"))
 FLUSH_SEC = 5.0
@@ -69,6 +70,8 @@ kernel32.GetProcessTimes.argtypes = [ctypes.c_void_p, ctypes.POINTER(wt.FILETIME
                                      ctypes.POINTER(wt.FILETIME),
                                      ctypes.POINTER(wt.FILETIME)]
 kernel32.TerminateProcess.argtypes = [ctypes.c_void_p, wt.UINT]
+kernel32.WaitForSingleObject.restype = wt.DWORD
+kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, wt.DWORD]
 kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
 
 
@@ -157,12 +160,32 @@ def _current_user_sid():
     return None
 
 
+def _icacls_grant_cut(icacls, path, ace, cut=True):
+    """给某个路径加 ACE；成功后再断继承（失败就停在加完 ACE 那一步）。"""
+    try:
+        args = [icacls, path]
+        for a in ace:
+            args += ["/grant:r", a]
+        r1 = subprocess.run(args, creationflags=0x08000000,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+        if r1.returncode != 0:
+            return False
+        if not cut:
+            return True
+        r2 = subprocess.run([icacls, path, "/inheritance:r"], creationflags=0x08000000,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+        return r2.returncode == 0
+    except Exception:
+        return False
+
+
 def harden_data_dir(d=None):
     """把数据目录的权限收成「当前用户 + SYSTEM + 管理员」，去掉继承来的其他授权。
 
-    只对数据目录本身动手，不改别的路径。先加 ACE 再断继承，任何一步失败就
-    停在原样（最坏也是维持 %LOCALAPPDATA% 的原有授权）。设 TYPECOUNT_NO_ACL=1
-    可以跳过这一步。
+    v1.4.1 起不只改目录：目录里**已经存在**的文件（stats.json / error.log /
+    daemon.pid 等）也逐个断继承，否则老文件会一直挂着 %LOCALAPPDATA% 继承来的
+    授权（比如沙箱账户组的只读权限）。之后新建的文件靠目录的 (OI)(CI) ACE 继承。
+    任何一步失败就停在原样；设 TYPECOUNT_NO_ACL=1 可跳过。
     """
     d = d or DATA_DIR
     if os.name != "nt":
@@ -171,28 +194,25 @@ def harden_data_dir(d=None):
                           "System32", "icacls.exe")
     if not os.path.exists(icacls):
         return False
-    ace = ["*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"]     # SYSTEM / 管理员
     sid = _current_user_sid()
     if sid:
-        ace.insert(0, sid + ":(OI)(CI)F")
+        who = sid
     else:
-        name = os.environ.get("USERNAME")
-        if not name:
+        who = os.environ.get("USERNAME")
+        if not who:
             return False
-        ace.insert(0, name + ":(OI)(CI)F")
-    try:
-        args = [icacls, d]
-        for a in ace:
-            args += ["/grant:r", a]
-        r1 = subprocess.run(args, creationflags=0x08000000,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
-        if r1.returncode != 0:
-            return False                      # 授权没加上，绝不断继承
-        r2 = subprocess.run([icacls, d, "/inheritance:r"], creationflags=0x08000000,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
-        return r2.returncode == 0
-    except Exception:
-        return False
+    dir_ace = [who + ":(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"]
+    file_ace = [who + ":F", "*S-1-5-18:F", "*S-1-5-32-544:F"]
+
+    dir_ok = _icacls_grant_cut(icacls, d, dir_ace)
+    files_ok = True
+    for name in ("stats.json", "stats.json.tmp", "error.log", "error.log.1",
+                 "daemon.pid", "daemon.pid.tmp"):
+        p = os.path.join(d, name)
+        if os.path.exists(p):
+            if not _icacls_grant_cut(icacls, p, file_ace):
+                files_ok = False
+    return dir_ok and files_ok
 
 
 _DATA_DIR_READY = [False]
@@ -247,18 +267,50 @@ def read_pid_file():
         return None, None
 
 
+def _process_cmdline(pid):
+    """读目标进程的命令行。读不到（权限、进程已退、CIM 失败）返回 None。
+
+    这是「只凭 python.exe 不能认定是本程序」的关键证据：我们的伴随进程命令行
+    必定含脚本名 typecount.py（打包后是 typecount.exe 的完整路径）。
+    """
+    try:
+        ps = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                          "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+        if not os.path.exists(ps):
+            ps = "powershell"
+        script = ("$p = Get-CimInstance Win32_Process -Filter 'ProcessId=%d';"
+                  " if ($p) { $p.CommandLine }" % int(pid))
+        r = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-Command", script],
+                           creationflags=0x08000000, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=20)
+        out = r.stdout.decode("utf-8", "ignore").strip()
+        return out or None
+    except Exception:
+        return None
+
+
 def pid_is_our_daemon(pid, created=None):
     """这个 pid 现在还是不是我们的统计进程。
 
-    三个条件同时满足才算：进程名是 python/pythonw/typecount.exe、
-    创建时间与 pid 文件记录相差不超过 2 秒、进程还活着。
+    四条同时满足才算：
+    1. 进程还活着，名字是 python / pythonw / typecount.exe；
+    2. 名字是 python*/pythonw* 时，命令行必须含 typecount —— 防止把别的
+       Python 程序（同一台机上很常见）当成自己的进程杀掉；
+    3. 创建时间与 pid 文件记录相差不超过 2 秒；
+    4. 打不开进程信息（权限不足等）一律算「不是」，宁可不杀。
     """
     if not pid:
         return False
     name = _process_image_name(pid)
     if name is None:
         return False
-    if name not in ("python.exe", "pythonw.exe", "typecount.exe"):
+    if name == "typecount.exe":
+        pass                                  # 打包版，进程名本身就是证据
+    elif name in ("python.exe", "pythonw.exe"):
+        cl = _process_cmdline(pid)
+        if not cl or "typecount" not in cl.lower():
+            return False
+    else:
         return False
     if created:
         got = _process_created_epoch(pid)
@@ -284,12 +336,52 @@ def new_day():
             "report_shown": False, "first_ts": None}
 
 
-def _safe_int(v, lo=0):
+def _safe_int(v, lo=0, hi=10 ** 9):
     try:
         n = int(v)
     except Exception:
         return lo
-    return n if n >= lo else lo
+    if n < lo:
+        return lo
+    return n if n <= hi else hi
+
+
+def valid_date_key(k):
+    """日期 key 必须是真实存在的 YYYY-MM-DD。
+
+    `datetime.date.fromisoformat` 会拒绝 2026-13-40 这种；再比对一次
+    `isoformat()`，防止 "2026-1-1" 这种写法混进来。
+    """
+    if not isinstance(k, str) or len(k) != 10:
+        return False
+    try:
+        d = dt.date.fromisoformat(k)
+    except Exception:
+        return False
+    return d.isoformat() == k
+
+
+def _clean_apps(ra):
+    """apps 只收「短字符串 → 正整数」；控制字符、双下划线、超长键一律丢。"""
+    out = {}
+    if not isinstance(ra, dict):
+        return out
+    for k, v in ra.items():
+        if not isinstance(k, str):
+            continue
+        kk = k.strip()
+        if not kk or len(kk) > 64 or kk.startswith("__"):
+            continue
+        if any(ord(c) < 32 for c in kk):
+            continue
+        try:
+            n = int(v)
+        except Exception:
+            continue
+        if n <= 0 or n > 10 ** 9:
+            continue
+        out[kk] = n
+    return out
 
 
 def _clean_day(raw):
@@ -306,24 +398,18 @@ def _clean_day(raw):
     hourly = [_safe_int(x) for x in hourly[:24]]
     hourly += [0] * (24 - len(hourly))
 
-    apps = {}
-    ra = raw.get("apps")
-    if isinstance(ra, dict):
-        for k, v in ra.items():
-            if isinstance(k, str) and 0 < len(k) <= 64 and not k.startswith("__"):
-                n = _safe_int(v)
-                if n:
-                    apps[k] = n
+    apps = _clean_apps(raw.get("apps"))
 
     try:
         active = float(raw.get("active_seconds") or 0.0)
     except Exception:
         active = 0.0
-    if active < 0 or active != active:
+    # NaN、±inf、负数都不收：它们会污染报表里的平均值和对比
+    if not math.isfinite(active) or active < 0:
         active = 0.0
 
     first_ts = raw.get("first_ts")
-    if not isinstance(first_ts, str):
+    if not isinstance(first_ts, str) or len(first_ts) > 40:
         first_ts = None
 
     return {"keys": _safe_int(raw.get("keys")),
@@ -358,7 +444,7 @@ class Store:
                 return
             days = {}
             for k, v in d["days"].items():
-                if not isinstance(k, str) or len(k) != 10:
+                if not valid_date_key(k):
                     continue
                 c = _clean_day(v)
                 if c is not None:
@@ -390,6 +476,26 @@ class Store:
                 os.replace(tmp, DATA_FILE)
             except Exception:
                 log_error()
+
+    def forget_apps(self, dry_run=False):
+        """只清 apps 字段，keys / hourly / backspace / active_seconds 一律不动。
+
+        返回 (涉及天数, 条目数)。dry_run=True 只统计不改、不落盘。
+        「停掉新增」和「删掉历史」是两件事，这个函数只做后者，必须显式调用。
+        """
+        with self.lock:
+            days = 0
+            entries = 0
+            for d in self.data["days"].values():
+                apps = d.get("apps") or {}
+                if apps:
+                    days += 1
+                    entries += len(apps)
+                    if not dry_run:
+                        d["apps"] = {}
+            if not dry_run and entries:
+                self.save()
+            return days, entries
 
 
 def log_error(msg=None):
@@ -2015,10 +2121,34 @@ def install_startup(here=None, startup_dir=None):
     return lnk
 
 
-def stop_daemon():
-    """按 pid 文件停掉后台统计：pid、进程名、创建时间三重核对。
+def _terminate(handle):
+    """结束进程并如实报告结果。返回 (是否成功, Win32 错误码)。"""
+    ctypes.set_last_error(0)
+    ok = kernel32.TerminateProcess(handle, 1)
+    return bool(ok), ctypes.get_last_error()
 
-    任何一项对不上就不动，宁可留着进程让用户自己关，也不误杀别人的进程。
+
+def _wait_process_exit(pid, timeout=5.0):
+    """等进程真正退出。返回 True 表示已经没了。
+
+    用 WaitForSingleObject 而不是「OpenProcess 能不能打开」：进程刚被杀、还没被
+    父进程回收时照样能打开，用打开成功当「还活着」会误判（测试里就踩到了）。
+    """
+    h = kernel32.OpenProcess(0x00100000, False, pid)   # SYNCHRONIZE
+    if not h:
+        return True                                    # 打不开就是已经退出了
+    try:
+        return kernel32.WaitForSingleObject(h, int(timeout * 1000)) == 0
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def stop_daemon():
+    """按 pid 文件停掉后台统计：进程名、命令行、创建时间逐项核对。
+
+    核对不过就不动进程；TerminateProcess 失败或进程没真退出时**保留** pid
+    文件并记错误，方便用户重试或改用任务管理器，不留「以为停了其实还在跑」
+    的状态。
     """
     pid, created = read_pid_file()
     if not pid:
@@ -2034,12 +2164,23 @@ def stop_daemon():
         return 0
     h = kernel32.OpenProcess(0x0001, False, pid)       # PROCESS_TERMINATE
     if not h:
-        print("打不开 pid %d，可能权限不足" % pid)
+        err = ctypes.get_last_error()
+        log_error("stop_daemon: OpenProcess 失败 pid=%d err=%d" % (pid, err))
+        print("打不开 pid %d（Win32 错误码 %d），可能权限不足；pid 文件保留" % (pid, err))
         return 1
     try:
-        kernel32.TerminateProcess(h, 1)
+        ok, err = _terminate(h)
     finally:
         kernel32.CloseHandle(h)
+    if not ok:
+        log_error("stop_daemon: TerminateProcess 失败 pid=%d err=%d" % (pid, err))
+        print("结束进程失败（Win32 错误码 %d）；pid 文件保留，可以重试一次，"
+              "或用任务管理器手动结束 pid %d" % (err, pid))
+        return 1
+    if not _wait_process_exit(pid):
+        log_error("stop_daemon: 已请求结束但 pid=%d 5 秒内未退出" % pid)
+        print("已经请求结束，但 pid %d 5 秒内还没退出；pid 文件保留，稍后再试一次" % pid)
+        return 1
     try:
         os.remove(PID_FILE)
     except OSError:
@@ -2070,6 +2211,20 @@ def main():
         return
     if "--install" in args:
         print(install_startup())
+        return
+    if "--forget-apps" in args:
+        # 只删历史里的应用名统计；不带 --yes 时只报告会删多少，不动文件
+        s = Store()
+        go = "--yes" in args
+        days, entries = s.forget_apps(dry_run=not go)
+        if not entries:
+            print("历史统计里没有应用名数据，没有需要删的")
+            return
+        if go:
+            print("已删除 %d 天里的 %d 条应用名统计；按键、退格、时段数据未改动" % (days, entries))
+        else:
+            print("将会删除 %d 天里的 %d 条应用名统计（按键、退格、时段不受影响）" % (days, entries))
+            print("确认清除请再执行一次并加 --yes：python typecount.py --forget-apps --yes")
         return
     if "--stop" in args:
         sys.exit(stop_daemon())

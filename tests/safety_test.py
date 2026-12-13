@@ -117,7 +117,15 @@ def case_log_rotation():
 def case_pid_identity():
     tc._write_pid()
     pid, created = tc.read_pid_file()
-    mine = tc.pid_is_our_daemon(pid, created)
+    # 本测试进程的命令行里没有 typecount，v1.4.1 起必须判为「不是」
+    no_cmd_rejected = not tc.pid_is_our_daemon(pid, created)
+    # 命令行里带 typecount.py 才算自己（真实场景由子进程覆盖，见 security_fix_test）
+    orig = tc._process_cmdline
+    tc._process_cmdline = lambda p: 'pythonw.exe "C:\\x\\typecount.py"'
+    try:
+        mine = tc.pid_is_our_daemon(pid, created)
+    finally:
+        tc._process_cmdline = orig
     # 冒充：pid 对，创建时间错（模拟 pid 被复用）
     with open(tc.PID_FILE, "w", encoding="ascii") as f:
         f.write("%d\n%d" % (os.getpid(), int(time.time()) - 600))
@@ -125,10 +133,11 @@ def case_pid_identity():
     impostor_rejected = not tc.pid_is_our_daemon(fake_pid, fake_created)
     # 不存在的 pid
     ghost = not tc.pid_is_our_daemon(9999999, int(time.time()))
-    ok = pid == os.getpid() and mine and impostor_rejected and ghost
+    ok = (pid == os.getpid() and mine and no_cmd_rejected
+          and impostor_rejected and ghost)
     check("5 pid-identity", ok,
-          "pid=%s created_ok=%s impostor_rejected=%s ghost=%s"
-          % (pid, mine, impostor_rejected, ghost))
+          "pid=%s cmdline_ok=%s no_cmdline_rejected=%s impostor=%s ghost=%s"
+          % (pid, mine, no_cmd_rejected, impostor_rejected, ghost))
 
 
 # ---------------------------------------------------------------- 6
@@ -211,10 +220,11 @@ def case_store_sanitize():
     days = s.data["days"]
     d1 = days.get("2026-13-40", {})
     d2 = days.get("2026-12-13", {})
+    # v1.4.1：不存在的日期整条丢弃（旧版只是把字段洗一遍）
     ok = ("bad" not in days
+          and "2026-13-40" not in days
           and "extra" not in s.data
-          and "keylog" not in d1
-          and d1.get("keys") == 0
+          and d1 == {}
           and d2.get("backspace", -1) == 0
           and d2.get("active_seconds") == 0.0
           and d2.get("apps") == {"Chrome": 7}
