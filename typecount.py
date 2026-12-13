@@ -20,6 +20,7 @@ import json
 import math
 import os
 import queue
+import re
 import subprocess
 import sys
 import tempfile
@@ -308,14 +309,22 @@ def _valid_created(v):
         return False
 
 
+PID_RE = re.compile(r"^[0-9]+$")
+CREATED_RE = re.compile(r"^[0-9]+(\.[0-9]+)?$")
+
+
 def read_pid_record():
     """读 pid 文件，返回 {"pid", "created", "state"}。
 
     state 四种：
-      ok      —— 两行，创建时间是有效正数，可以完整核对身份
-      legacy  —— 只有一行 pid（老版本写的），没有创建时间，无法充分确认身份
-      invalid —— 有第二行但不是有效正数（0 / 负数 / 乱码 / NaN），同样不可信
-      missing —— 文件不存在（或读不出来），等于没有记录
+      ok      —— 正好两行：pid、创建时间，且创建时间是有效正数
+      legacy  —— 正好一行 pid（老版本写的），没有创建时间，无法充分确认身份
+      invalid —— 其它一切：空文件、第一行不是正十进制整数、第二行不是有效正数、
+                 出现第三行、出现空行、含非法字符、读文件本身出错
+      missing —— 文件不存在
+
+    格式是**严格**的：不多不少两行，空行和多余行都不静默忽略——多出来的内容
+    说明文件已经不是本程序写的那份，宁可按损坏处理。
 
     区分 legacy/invalid 和 ok 是要紧的：前两种只能保守处理，不能凭 pid 加
     脚本路径就去结束进程——pid 会被系统复用，光有 pid 说明不了什么。
@@ -324,23 +333,30 @@ def read_pid_record():
         if not os.path.exists(PID_FILE):
             return {"pid": None, "created": None, "state": PID_MISSING}
         with open(PID_FILE, "r", encoding="ascii", errors="ignore") as f:
-            lines = [x.strip() for x in f.read().splitlines() if x.strip()]
+            raw = f.read()
     except Exception:
         return {"pid": None, "created": None, "state": PID_INVALID}
-    if not lines:
+
+    # 末尾单个换行是正常的（写文件时行尾），其余空行一律算损坏
+    text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    if text.endswith("\n"):
+        text = text[:-1]
+    if not text:
         return {"pid": None, "created": None, "state": PID_INVALID}
-    try:
-        pid = int(lines[0])
-    except Exception:
+    lines = text.split("\n")
+    first = lines[0].strip()
+    if not PID_RE.match(first):
         return {"pid": None, "created": None, "state": PID_INVALID}
+    pid = int(first)
     if pid <= 0:
         return {"pid": None, "created": None, "state": PID_INVALID}
     if len(lines) == 1:
         return {"pid": pid, "created": None, "state": PID_LEGACY}
-    try:
-        created = float(lines[1])
-    except Exception:
-        return {"pid": pid, "created": None, "state": PID_INVALID}
+    if len(lines) > 2:
+        return {"pid": pid, "created": None, "state": PID_INVALID}    # 第三行及之后
+    if not lines[1].strip() or not CREATED_RE.match(lines[1].strip()):
+        return {"pid": pid, "created": None, "state": PID_INVALID}    # 空行 / 非法字符
+    created = float(lines[1])
     if not _valid_created(created):
         return {"pid": pid, "created": None, "state": PID_INVALID}
     return {"pid": pid, "created": created, "state": PID_OK}
@@ -2341,12 +2357,30 @@ def _wait_handle_exit(handle, timeout=5.0):
 
 
 def stop_daemon(timeout=5.0):
+    """停掉后台统计的对外入口：任何异常都不许逃出去。
+
+    内部实现是 _stop_daemon()；这里兜底一层，异常只记为日志并返回非零，
+    绝不把栈抛给调用方（BAT 脚本、--stop、托盘菜单都靠返回值判断）。
+    """
+    try:
+        return _stop_daemon(timeout)
+    except Exception:
+        log_error("stop_daemon: 未预期异常，已中止，未确认结束任何进程")
+        print("停止操作遇到未预期的错误（已记录到 error.log）。没有结束任何进程，"
+              "pid 文件保留；可以重试一次，或用任务管理器按 pid 手动处理。")
+        return 3
+
+
+def _stop_daemon(timeout=5.0):
     """按 pid 文件停掉后台统计：身份核验、结束、等待都在同一个句柄上完成。
 
     只打开一次进程（查询 + 结束 + 同步三合一权限），核验通过后直接用这个
     句柄结束并等待，不在核验和结束之间重新打开——避免 pid 在那段时间被复用。
     任何一步无法确认（记录不可信、打不开、读不到身份、结束失败、等不到退出）
     都保留 pid 文件并记错误，只有确认进程真的没了才删 pid 文件。
+
+    返回值：0 = 不需要停/已停掉；1 = 无法确认，未动进程；2 = pid 记录本身损坏
+    （连 pid 都读不出来，什么都没做）；3 = 未预期异常（由外层兜底）。
 
     旧格式（只有一行 pid）的处理：pid 会被系统复用，光凭 pid 加脚本路径不足以
     认定「这就是后台统计」，所以不结束进程、保留记录，让用户按提示处理；只有
@@ -2357,6 +2391,15 @@ def stop_daemon(timeout=5.0):
     if state == PID_MISSING:
         print("没有在跑：找不到 pid 记录")
         return 0
+    if state == PID_INVALID and not pid:
+        # 文件坏了，连 pid 都没解出来：什么都不做，也不猜
+        log_error("stop_daemon: pid 记录损坏（读不出有效 pid），未执行任何操作")
+        print("daemon.pid 的内容已经损坏（空文件、不是数字、负数 PID 或读取失败），"
+              "读不出有效的进程号。没有结束任何进程，这份记录原样保留。\n"
+              "处理办法：确认后台统计没在跑之后，直接删除 daemon.pid，再重新启动一次"
+              "后台统计；如果后台统计还在跑，请用任务管理器按名字结束 python.exe / "
+              "pythonw.exe 对应的统计进程。")
+        return 2
     if state in (PID_LEGACY, PID_INVALID):
         # 先进去看一眼进程还在不在：87 说明 pid 已经空了，残留记录可以直接清
         h, err = _open_daemon(pid) if pid else (None, ERROR_INVALID_PARAMETER)
@@ -2371,12 +2414,12 @@ def stop_daemon(timeout=5.0):
                       "后台统计（新版会把记录写成两行）；确认没有后台统计在跑时，也可以"
                       "删除 daemon.pid。" % (pid, pid))
             else:
-                log_error("stop_daemon: pid=%d 的记录创建时间非法，无法确认身份，未动进程"
-                          % pid)
-                print("pid %d 的记录里创建时间不合法（0 / 负数 / 乱码）。无法确认它是不是"
-                      "统计进程，没有动它，记录保留。\n处理办法：用任务管理器结束 pid %d 后"
-                      "重新启动一次后台统计（新版会写入有效创建时间）；确认没有后台统计在"
-                      "跑时，也可以删除 daemon.pid。" % (pid, pid))
+                log_error("stop_daemon: pid=%d 的记录格式不合规（多余行/空行/创建时间非法），"
+                          "无法确认身份，未动进程" % pid)
+                print("pid %d 的记录格式不合规（多余行、空行、或创建时间非法）。无法确认它"
+                      "是不是统计进程，没有动它，记录保留。\n处理办法：用任务管理器结束 "
+                      "pid %d 后重新启动一次后台统计（新版会写入严格两行）；确认没有后台"
+                      "统计在跑时，也可以删除 daemon.pid。" % (pid, pid))
             return 1
         if err == ERROR_INVALID_PARAMETER:
             print("pid %d 对应的进程已经不存在，清掉残留的 pid 记录" % pid)

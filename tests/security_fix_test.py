@@ -560,6 +560,130 @@ if pidF:
     rc = tc.stop_daemon()
     check("无文件→rc=0", rc == 0, "rc=%d" % rc)
 
+# ------------------------------------------------ 损坏 pid 文件：不许抛异常、不许误杀
+print("== 损坏 pid 文件 ==")
+childG = spawn(["typecount.py", "--headless"])
+pidG = None
+for _ in range(50):
+    time.sleep(0.2)
+    r = tc.read_pid_record()
+    if r["state"] == tc.PID_OK and tc._process_created_epoch(r["pid"]) is not None:
+        pidG = r["pid"]
+        break
+check("损坏用例守护进程起来", pidG is not None, str(pidG))
+
+
+def write_raw(body_text, mode="w"):
+    with open(tc.PID_FILE, mode, encoding="ascii") as f:
+        f.write(body_text)
+
+
+def call_stop():
+    """调用 stop_daemon，返回 (rc, 是否抛异常)。"""
+    try:
+        return tc.stop_daemon(), False
+    except Exception as e:                                  # noqa: BLE001
+        return e, True
+
+
+def alive(p):
+    return tc._process_created_epoch(p) is not None
+
+
+if pidG:
+    good_g = tc._process_created_epoch(pidG)
+
+    # 1. 空文件
+    write_raw("")
+    r = tc.read_pid_record()
+    check("空文件→invalid", r["state"] == tc.PID_INVALID, r["state"])
+    check("空文件→pid=None", r["pid"] is None, str(r["pid"]))
+    rc, raised = call_stop()
+    check("空文件→rc=2", rc == 2, "rc=%s" % rc)
+    check("空文件→不抛异常", not raised, str(rc))
+    check("空文件→记录保留", os.path.exists(tc.PID_FILE))
+    check("空文件→守护进程仍活", alive(pidG))
+    check("空文件→写日志", "记录损坏" in read_log())
+
+    # 2. 第一行不是整数
+    write_raw("abc\n123")
+    r = tc.read_pid_record()
+    check("乱码pid→invalid", r["state"] == tc.PID_INVALID and r["pid"] is None, r["state"])
+    rc, raised = call_stop()
+    check("乱码pid→rc=2", rc == 2, "rc=%s" % rc)
+    check("乱码pid→不抛异常", not raised)
+    check("乱码pid→记录保留", os.path.exists(tc.PID_FILE))
+    check("乱码pid→守护进程仍活", alive(pidG))
+
+    # 3. 负数 PID
+    write_raw("-5\n123")
+    r = tc.read_pid_record()
+    check("负pid→invalid", r["state"] == tc.PID_INVALID and r["pid"] is None, r["state"])
+    rc, raised = call_stop()
+    check("负pid→rc=2", rc == 2, "rc=%s" % rc)
+    check("负pid→守护进程仍活", alive(pidG))
+
+    # 4. 第三行（不能静默忽略）
+    write_raw("%d\n%d\n999" % (pidG, int(good_g)))
+    r = tc.read_pid_record()
+    check("第三行→invalid", r["state"] == tc.PID_INVALID, r["state"])
+    rc, raised = call_stop()
+    check("第三行→rc=1", rc == 1, "rc=%s" % rc)
+    check("第三行→记录保留", os.path.exists(tc.PID_FILE))
+    check("第三行→守护进程仍活", alive(pidG))
+    check("第三行→写日志", "格式不合规" in read_log())
+
+    # 5. 尾部多余空行
+    write_raw("%d\n%d\n\n" % (pidG, int(good_g)))
+    r = tc.read_pid_record()
+    check("尾部空行→invalid", r["state"] == tc.PID_INVALID, r["state"])
+    rc, raised = call_stop()
+    check("尾部空行→rc=1", rc == 1, "rc=%s" % rc)
+    check("尾部空行→守护进程仍活", alive(pidG))
+
+    # 6. 中间空行
+    write_raw("%d\n\n%d" % (pidG, int(good_g)))
+    r = tc.read_pid_record()
+    check("中间空行→invalid", r["state"] == tc.PID_INVALID, r["state"])
+    rc, raised = call_stop()
+    check("中间空行→守护进程仍活", alive(pidG))
+
+    # 7. 非法字符
+    write_raw("%d\n1e5" % pidG)
+    check("科学计数→invalid", tc.read_pid_record()["state"] == tc.PID_INVALID)
+    write_raw("%d %d\n%d" % (pidG, pidG, int(good_g)))
+    check("空格分隔→invalid", tc.read_pid_record()["state"] == tc.PID_INVALID)
+
+    # 8. 读取失败（拿一个目录占住 pid 文件位置，open 必失败）
+    os.remove(tc.PID_FILE)
+    os.makedirs(tc.PID_FILE)
+    try:
+        r = tc.read_pid_record()
+        check("读取失败→invalid", r["state"] == tc.PID_INVALID and r["pid"] is None, r["state"])
+        rc, raised = call_stop()
+        check("读取失败→rc=2", rc == 2, "rc=%s" % rc)
+        check("读取失败→不抛异常", not raised)
+        check("读取失败→守护进程仍活", alive(pidG))
+    finally:
+        os.rmdir(tc.PID_FILE)
+
+    # 9. 尾部单个换行是正常写法，必须判 ok
+    write_raw("%d\n%d\n" % (pidG, int(good_g)))
+    r = tc.read_pid_record()
+    check("尾部单换行→ok", r["state"] == tc.PID_OK, r["state"])
+
+    # 守护进程全程没被误杀，最后正常停掉
+    check("损坏用例结束前进程仍活", alive(pidG))
+    rc, raised = call_stop()
+    goneG = False
+    for _ in range(50):
+        if childG.poll() is not None:
+            goneG = True
+            break
+        time.sleep(0.1)
+    check("恢复正常记录后停止 rc=0", rc == 0, "rc=%s" % rc)
+    check("恢复正常记录后进程退出", goneG, "rc=%s" % childG.poll())
+
 # ------------------------------------------------ ACL：逐条核对每个账户
 print("== ACL 已存在文件 ==")
 if os.name == "nt":
