@@ -56,7 +56,7 @@ pythonw typecount.py --headless   :: 只有后台计数，没有托盘和界面
 pythonw typecount.py --report    :: 立刻看今天
 python  typecount.py --stats     :: 终端打印今天数字
 python  typecount.py --install    :: 装开机自启
-python  typecount.py --stop       :: 停掉后台统计（核 pid + 命令行含 typecount + 创建时间）
+python  typecount.py --stop       :: 停掉后台统计（核进程路径 + 命令行指向本脚本 + 创建时间）
 python  typecount.py --forget-apps       :: 看看历史应用名会删多少条（不删）
 python  typecount.py --forget-apps --yes :: 真删应用名，其他统计不动
 python  typecount.py --version    :: 看版本

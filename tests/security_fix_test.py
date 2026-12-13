@@ -159,6 +159,17 @@ check("apps 值正确", apps.get("Chrome") == 10 and apps.get("wechat") == 6)
 check("非字符串键被拒", tc._clean_apps({7: 4, b"x": 3, "ok": 1}) == {"ok": 1})
 
 # ------------------------------------------------ P2 stop_daemon 身份
+print("== P2 命令行路径核对 ==")
+check("本脚本路径识别", tc._owns_script_token(tc.OUR_SCRIPT) is True)
+check("其他目录同名拒绝",
+      tc._owns_script_token(os.path.join(BASE, "other", "typecount.py")) is False)
+check("相对文件名接受", tc._owns_script_token("typecount.py") is True)
+check("参数里含词不算", tc._owns_script_token("import typecount") is False)
+check("-c 形式不算", tc.cmdline_is_ours(
+    'python.exe -c "import typecount"') is False)
+check("真实脚本路径算", tc.cmdline_is_ours(
+    'pythonw.exe "%s"' % tc.OUR_SCRIPT) is True)
+
 print("== P2 stop_daemon 身份与失败路径 ==")
 foreign = spawn(["-c", "import time; time.sleep(30)"])
 time.sleep(1.2)
@@ -171,6 +182,35 @@ check("外来python不被杀", rc == 0 and alive, "rc=%d alive=%s" % (rc, alive)
 check("外来python pid文件清掉", not os.path.exists(tc.PID_FILE))
 foreign.kill()
 
+# 参数里碰巧带 typecount 词的 python
+word = spawn(["-c", "print('typecount'); import time; time.sleep(30)"])
+time.sleep(1.2)
+created = tc._process_created_epoch(word.pid)
+with open(tc.PID_FILE, "w", encoding="ascii") as f:
+    f.write("%d\n%d" % (word.pid, int(created)))
+rc = tc.stop_daemon()
+alive = tc._process_created_epoch(word.pid) is not None
+check("含词的python不被杀", rc == 0 and alive, "rc=%d alive=%s" % (rc, alive))
+word.kill()
+
+# 另一个目录下同名 typecount.py
+other_dir = os.path.join(BASE, "other")
+os.makedirs(other_dir, exist_ok=True)
+fake = os.path.join(other_dir, "typecount.py")
+with open(fake, "w", encoding="utf-8") as f:
+    f.write("import time\ntime.sleep(30)\n")
+other = subprocess.Popen([PY, fake], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+CHILDREN.append(other)
+time.sleep(1.5)
+created = tc._process_created_epoch(other.pid)
+with open(tc.PID_FILE, "w", encoding="ascii") as f:
+    f.write("%d\n%d" % (other.pid, int(created)))
+rc = tc.stop_daemon()
+alive = tc._process_created_epoch(other.pid) is not None
+check("别的目录同名脚本不被杀", rc == 0 and alive, "rc=%d alive=%s" % (rc, alive))
+other.kill()
+
 # 真起一个 headless 统计进程
 child = spawn(["typecount.py", "--headless"])
 real_pid = None
@@ -182,35 +222,112 @@ for _ in range(50):
         break
 check("headless 子进程起来了", real_pid is not None, str(real_pid))
 
+
+def read_log():
+    try:
+        with open(tc.LOG_FILE, "r", encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
 if real_pid:
+    # TerminateProcess 失败
     orig = tc._terminate
     tc._terminate = lambda h: (False, 5)
     rc = tc.stop_daemon()
     tc._terminate = orig
-    still = tc._process_created_epoch(real_pid) is not None
     check("TerminateProcess失败→rc=1", rc == 1, "rc=%d" % rc)
     check("失败保留pid文件", os.path.exists(tc.PID_FILE))
-    check("失败进程仍在", still)
-    log = ""
-    try:
-        with open(tc.LOG_FILE, "r", encoding="utf-8") as f:
-            log = f.read()
-    except OSError:
-        pass
-    check("失败写入error.log", "TerminateProcess" in log)
+    check("失败进程仍在", tc._process_created_epoch(real_pid) is not None)
+    check("失败写入error.log", "TerminateProcess" in read_log())
 
+    # OpenProcess 权限不足（真实句柄拿不到，模拟错误码）
+    orig_open = tc._open_for_terminate
+    tc._open_for_terminate = lambda p: (None, tc.ERROR_ACCESS_DENIED)
+    rc = tc.stop_daemon()
+    tc._open_for_terminate = orig_open
+    check("权限不足→rc=1", rc == 1, "rc=%d" % rc)
+    check("权限不足保留pid文件", os.path.exists(tc.PID_FILE))
+    check("权限不足写日志", "权限不足" in read_log())
+
+    # OpenProcess 其他错误
+    tc._open_for_terminate = lambda p: (None, 1234)
+    rc = tc.stop_daemon()
+    tc._open_for_terminate = orig_open
+    check("未知错误→rc=1", rc == 1, "rc=%d" % rc)
+    check("未知错误保留pid文件", os.path.exists(tc.PID_FILE))
+
+    # WaitForSingleObject 超时（模拟已请求结束但没死）
+    orig_term = tc._terminate
+    tc._terminate = lambda h: (True, 0)
+    rc = tc.stop_daemon(timeout=0.3)
+    tc._terminate = orig_term
+    check("等待超时→rc=1", rc == 1, "rc=%d" % rc)
+    check("超时保留pid文件", os.path.exists(tc.PID_FILE))
+    check("超时进程仍在", tc._process_created_epoch(real_pid) is not None)
+    check("超时写日志", "未退出" in read_log())
+
+    # WaitForSingleObject 返回意外码
+    orig_wait = tc._wait_handle_exit
+    tc._wait_handle_exit = lambda h, t: 5
+    rc = tc.stop_daemon()
+    tc._wait_handle_exit = orig_wait
+    check("等待返回异常码→rc=1", rc == 1, "rc=%d" % rc)
+    check("异常码保留pid文件", os.path.exists(tc.PID_FILE))
+    check("异常码写日志", "WaitForSingleObject" in read_log())
+
+    # 到此进程应已被真的杀掉（上一条已经 TerminateProcess 成功）
+    for _ in range(50):
+        if child.poll() is not None:
+            break
+        time.sleep(0.1)
+
+    # 正常路径：重起一个，正常停
+    child2 = spawn(["typecount.py", "--headless"])
+    real2 = None
+    for _ in range(50):
+        time.sleep(0.2)
+        p, c = tc.read_pid_file()
+        if p and tc._process_created_epoch(p) is not None:
+            real2 = p
+            break
+    check("第二个 headless 起来", real2 is not None, str(real2))
     rc = tc.stop_daemon()
     gone = False
-    for _ in range(50):            # 子进程由本测试当父进程，用 poll 回收才算真没了
-        if child.poll() is not None:
+    for _ in range(50):
+        if child2.poll() is not None:
             gone = True
             break
         time.sleep(0.1)
-    check("重试成功 rc=0", rc == 0, "rc=%d" % rc)
-    check("进程已退出", gone, "rc=%s" % child.poll())
-    check("成功后pid文件删除", not os.path.exists(tc.PID_FILE))
+    check("正常停止 rc=0", rc == 0, "rc=%d" % rc)
+    check("正常停止进程已退出", gone, "rc=%s" % child2.poll())
+    check("正常停止删pid文件", not os.path.exists(tc.PID_FILE))
 
-# ------------------------------------------------ ACL 覆盖已有文件
+    # 进程已经退出（核对通过但 pid 已不存在）：走 ERROR_INVALID_PARAMETER 分支
+    # 注意不能拿刚 wait 过的子进程 pid 来测：父进程还握着句柄时 OpenProcess 仍能成功。
+    free_pid = None
+    for cand in range(65000, 60000, -1):
+        h, err = tc._open_for_terminate(cand)
+        if h:
+            tc.kernel32.CloseHandle(h)
+        elif err == tc.ERROR_INVALID_PARAMETER:
+            free_pid = cand
+            break
+    check("找到不存在的 pid", free_pid is not None, str(free_pid))
+    if free_pid:
+        with open(tc.PID_FILE, "w", encoding="ascii") as f:
+            f.write("%d" % free_pid)
+        orig_id = tc.pid_is_our_daemon
+        tc.pid_is_our_daemon = lambda p, c=None: True
+        try:
+            rc = tc.stop_daemon()
+        finally:
+            tc.pid_is_our_daemon = orig_id
+        check("进程已退出→rc=0", rc == 0, "rc=%d" % rc)
+        check("进程已退出清pid文件", not os.path.exists(tc.PID_FILE))
+
+# ------------------------------------------------ ACL：三方可读 + 无继承
 print("== ACL 已存在文件 ==")
 if os.name == "nt":
     acl_dir = os.path.join(BASE, "acl_case")
@@ -223,7 +340,10 @@ if os.name == "nt":
     check("harden 返回成功", ok is True)
     icacls = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
                           "System32", "icacls.exe")
+    sid = tc._current_user_sid() or ""
+    user = os.environ.get("USERNAME", "")
     all_clean = True
+    rights_ok = True
     detail = []
     for n in ("stats.json", "error.log", "daemon.pid"):
         r = subprocess.run([icacls, os.path.join(acl_dir, n)], capture_output=True)
@@ -231,12 +351,25 @@ if os.name == "nt":
         inherited = [ln.strip() for ln in out.splitlines() if "(I)(" in ln]
         if inherited:
             all_clean = False
-        detail.append("%s:inherit=%d" % (n, len(inherited)))
+        has_me = (bool(sid) and sid.lstrip("*") in out) or (bool(user) and user in out)
+        has_sys = "SYSTEM" in out.upper()
+        has_adm = "Administrators" in out or "ADMINISTRATORS" in out.upper()
+        f_lines = [ln for ln in out.splitlines() if "(F)" in ln]
+        if not (has_me and has_sys and has_adm and len(f_lines) >= 3):
+            rights_ok = False
+        detail.append("%s:inherit=%d me=%s sys=%s adm=%s F=%d"
+                      % (n, len(inherited), has_me, has_sys, has_adm, len(f_lines)))
     check("已有文件无继承ACE", all_clean, " ".join(detail))
-    # 目录也应是干净的
+    check("三方权限都存在", rights_ok, " ".join(detail))
+    # 目录也应是干净的，且三方权限齐全
     r = subprocess.run([icacls, acl_dir], capture_output=True)
-    dlines = [ln for ln in r.stdout.decode("gbk", "ignore").splitlines() if "(I)(" in ln]
+    dout = r.stdout.decode("gbk", "ignore")
+    dlines = [ln for ln in dout.splitlines() if "(I)(" in ln]
     check("目录无继承ACE", dlines == [], "left=%d" % len(dlines))
+    d_ok = ((bool(sid) and sid.lstrip("*") in dout) or (bool(user) and user in dout))
+    check("目录三方权限", d_ok and "SYSTEM" in dout.upper()
+          and "ADMINISTRATORS" in dout.upper()
+          and len([ln for ln in dout.splitlines() if "(F)" in ln]) >= 3)
 else:
     check("ACL 用例仅 Windows", True)
 

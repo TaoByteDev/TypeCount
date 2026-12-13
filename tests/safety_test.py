@@ -119,11 +119,17 @@ def case_pid_identity():
     pid, created = tc.read_pid_file()
     # 本测试进程的命令行里没有 typecount，v1.4.1 起必须判为「不是」
     no_cmd_rejected = not tc.pid_is_our_daemon(pid, created)
-    # 命令行里带 typecount.py 才算自己（真实场景由子进程覆盖，见 security_fix_test）
+    # 命令行里带**本脚本真实路径**才算自己（真实进程覆盖见 security_fix_test）
     orig = tc._process_cmdline
-    tc._process_cmdline = lambda p: 'pythonw.exe "C:\\x\\typecount.py"'
+    tc._process_cmdline = lambda p: 'pythonw.exe "%s"' % tc.OUR_SCRIPT
     try:
         mine = tc.pid_is_our_daemon(pid, created)
+    finally:
+        tc._process_cmdline = orig
+    # 另一个目录下的同名脚本不是我们
+    tc._process_cmdline = lambda p: 'python.exe "C:\\other\\typecount.py"'
+    try:
+        other_dir_rejected = not tc.pid_is_our_daemon(pid, created)
     finally:
         tc._process_cmdline = orig
     # 冒充：pid 对，创建时间错（模拟 pid 被复用）
@@ -134,10 +140,11 @@ def case_pid_identity():
     # 不存在的 pid
     ghost = not tc.pid_is_our_daemon(9999999, int(time.time()))
     ok = (pid == os.getpid() and mine and no_cmd_rejected
-          and impostor_rejected and ghost)
+          and other_dir_rejected and impostor_rejected and ghost)
     check("5 pid-identity", ok,
-          "pid=%s cmdline_ok=%s no_cmdline_rejected=%s impostor=%s ghost=%s"
-          % (pid, mine, no_cmd_rejected, impostor_rejected, ghost))
+          "pid=%s cmdline_ok=%s no_cmdline=%s other_dir=%s impostor=%s ghost=%s"
+          % (pid, mine, no_cmd_rejected, other_dir_rejected,
+             impostor_rejected, ghost))
 
 
 # ---------------------------------------------------------------- 6

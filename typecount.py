@@ -73,6 +73,23 @@ kernel32.TerminateProcess.argtypes = [ctypes.c_void_p, wt.UINT]
 kernel32.WaitForSingleObject.restype = wt.DWORD
 kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, wt.DWORD]
 kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+kernel32.LocalFree.restype = ctypes.c_void_p
+kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+
+# 命令行拆词交给系统：CommandLineToArgvW 才是 Windows 真正的分词规则
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+shell32.CommandLineToArgvW.restype = ctypes.POINTER(wt.LPWSTR)
+shell32.CommandLineToArgvW.argtypes = [wt.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+
+# 自己是谁：开发态是脚本路径，打包态是 exe 路径
+OUR_SCRIPT = os.path.abspath(__file__)
+OUR_EXE = os.path.abspath(sys.executable)
+FROZEN = bool(getattr(sys, "frozen", False))
+
+ERROR_ACCESS_DENIED = 5
+ERROR_INVALID_PARAMETER = 87          # OpenProcess 对不存在的 pid 返回这个
+WAIT_OBJECT_0 = 0
+WAIT_TIMEOUT = 258
 
 
 class KBDLLHOOKSTRUCT(ctypes.Structure):
@@ -126,20 +143,26 @@ def _process_created_epoch(pid):
         kernel32.CloseHandle(h)
 
 
-def _process_image_name(pid):
+def _process_image_path(pid):
+    """进程可执行文件的完整路径。拿不到返回 None。"""
     h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not h:
         return None
     try:
-        buf = ctypes.create_unicode_buffer(512)
-        size = wt.DWORD(512)
+        buf = ctypes.create_unicode_buffer(1024)
+        size = wt.DWORD(1024)
         if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
-            return os.path.basename(buf.value).lower()
+            return buf.value or None
         return None
     except Exception:
         return None
     finally:
         kernel32.CloseHandle(h)
+
+
+def _process_image_name(pid):
+    path = _process_image_path(pid)
+    return os.path.basename(path).lower() if path else None
 
 
 def _current_user_sid():
@@ -289,26 +312,82 @@ def _process_cmdline(pid):
         return None
 
 
+def _cmdline_tokens(cmdline):
+    """按 Windows 规则把命令行拆成参数。拆不出来返回空列表。"""
+    if not cmdline:
+        return []
+    try:
+        n = ctypes.c_int(0)
+        arr = shell32.CommandLineToArgvW(cmdline, ctypes.byref(n))
+        if not arr:
+            return []
+        try:
+            return [arr[i] for i in range(n.value) if arr[i]]
+        finally:
+            kernel32.LocalFree(ctypes.cast(arr, ctypes.c_void_p))
+    except Exception:
+        return []
+
+
+def _same_file(a, b):
+    if not a or not b:
+        return False
+    try:
+        if os.path.exists(a) and os.path.exists(b):
+            return os.path.samefile(a, b)
+    except Exception:
+        pass
+    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
+def _owns_script_token(tok):
+    """这个参数是不是「我们那个 typecount.py」的路径。
+
+    绝对路径：必须和本进程的脚本是同一个文件（samefile 或规范化后相等），
+    光文件名一样不算——另一个目录下的 typecount.py 是别人的。
+    相对路径：只认文件名恰好 typecount.py（`python typecount.py` 这种启动方式
+    拿不到对方的工作目录，只能靠文件名）。
+    """
+    t = (tok or "").strip().strip('"')
+    if not t or t.startswith("-"):
+        return False
+    if os.path.isabs(t):
+        return _same_file(t, OUR_SCRIPT)
+    return os.path.basename(t).lower() == "typecount.py"
+
+
+def cmdline_is_ours(cmdline):
+    """命令行里有一个参数指向我们的脚本，才算是我们的进程。
+
+    `python -c "import typecount"`、`python other.py typecount` 这类只是
+    「碰巧含这个词」，拆词后没有脚本路径参数，一律不算。
+    """
+    return any(_owns_script_token(t) for t in _cmdline_tokens(cmdline))
+
+
 def pid_is_our_daemon(pid, created=None):
     """这个 pid 现在还是不是我们的统计进程。
 
-    四条同时满足才算：
-    1. 进程还活着，名字是 python / pythonw / typecount.exe；
-    2. 名字是 python*/pythonw* 时，命令行必须含 typecount —— 防止把别的
-       Python 程序（同一台机上很常见）当成自己的进程杀掉；
+    条件：
+    1. 进程还活着；
+    2. 打包版：exe 全路径就是本程序；
+       开发版：进程是 python/pythonw，且命令行里有一个参数指向**本脚本的
+       真实路径**（不是「命令行里出现过 typecount 这个词」）；
     3. 创建时间与 pid 文件记录相差不超过 2 秒；
-    4. 打不开进程信息（权限不足等）一律算「不是」，宁可不杀。
+    4. 任何一项读不到（权限不足等）都算「不是」，宁可不杀。
     """
     if not pid:
         return False
-    name = _process_image_name(pid)
-    if name is None:
+    path = _process_image_path(pid)
+    if not path:
         return False
+    name = os.path.basename(path).lower()
     if name == "typecount.exe":
-        pass                                  # 打包版，进程名本身就是证据
+        # 开发态下跑着任何 typecount.exe 都不是我们；打包态必须是本 exe
+        if not (FROZEN and _same_file(path, OUR_EXE)):
+            return False
     elif name in ("python.exe", "pythonw.exe"):
-        cl = _process_cmdline(pid)
-        if not cl or "typecount" not in cl.lower():
+        if not cmdline_is_ours(_process_cmdline(pid)):
             return False
     else:
         return False
@@ -1238,7 +1317,8 @@ MF_STRING, MF_SEPARATOR, MF_GRAYED = 0, 0x800, 0x1
 TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_NONOTIFY = 0x100, 0x2, 0x80
 HWND_MESSAGE = -3
 
-shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+# shell32 在文件开头就加载了（CommandLineToArgvW 用），这里直接复用。
+# 注意别重新 WinDLL 一遍：那会把已经设好的函数原型全部清掉。
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
 
@@ -2128,27 +2208,34 @@ def _terminate(handle):
     return bool(ok), ctypes.get_last_error()
 
 
-def _wait_process_exit(pid, timeout=5.0):
-    """等进程真正退出。返回 True 表示已经没了。
+def _open_for_terminate(pid):
+    """一次性申请 TERMINATE | SYNCHRONIZE，后面结束和等待都用这个句柄。
 
-    用 WaitForSingleObject 而不是「OpenProcess 能不能打开」：进程刚被杀、还没被
-    父进程回收时照样能打开，用打开成功当「还活着」会误判（测试里就踩到了）。
+    返回 (句柄, 错误码)。句柄为 None 时看错误码：
+      87 (ERROR_INVALID_PARAMETER) = 这个 pid 不存在（进程已经退出）
+      5  (ERROR_ACCESS_DENIED)     = 权限不足，无法确认它到底还在不在
+      其他                          = 未知错误
     """
-    h = kernel32.OpenProcess(0x00100000, False, pid)   # SYNCHRONIZE
-    if not h:
-        return True                                    # 打不开就是已经退出了
-    try:
-        return kernel32.WaitForSingleObject(h, int(timeout * 1000)) == 0
-    finally:
-        kernel32.CloseHandle(h)
+    ctypes.set_last_error(0)
+    h = kernel32.OpenProcess(0x0001 | 0x00100000, False, pid)   # TERMINATE | SYNCHRONIZE
+    return (h or None), ctypes.get_last_error()
 
 
-def stop_daemon():
-    """按 pid 文件停掉后台统计：进程名、命令行、创建时间逐项核对。
+def _wait_handle_exit(handle, timeout=5.0):
+    """在已经打开的句柄上等它变成有信号。返回 WaitForSingleObject 的原始码。
 
-    核对不过就不动进程；TerminateProcess 失败或进程没真退出时**保留** pid
-    文件并记错误，方便用户重试或改用任务管理器，不留「以为停了其实还在跑」
-    的状态。
+    0   = WAIT_OBJECT_0，进程确实退出了
+    258 = WAIT_TIMEOUT，超时了，不能认定退出
+    其他 = 系统错误，同样不能认定退出
+    """
+    return kernel32.WaitForSingleObject(handle, int(timeout * 1000))
+
+
+def stop_daemon(timeout=5.0):
+    """按 pid 文件停掉后台统计：进程名/路径、命令行、创建时间逐项核对。
+
+    核对不过就不动进程；任何一步无法确认（打不开进程、结束失败、等不到退出）
+    都保留 pid 文件并记错误，只有确认进程真的没了才删 pid 文件。
     """
     pid, created = read_pid_file()
     if not pid:
@@ -2162,31 +2249,51 @@ def stop_daemon():
         except OSError:
             pass
         return 0
-    h = kernel32.OpenProcess(0x0001, False, pid)       # PROCESS_TERMINATE
+    h, err = _open_for_terminate(pid)
     if not h:
-        err = ctypes.get_last_error()
+        if err == ERROR_INVALID_PARAMETER:
+            # 核对通过但进程已经没了：pid 文件是残留，可以直接清
+            print("统计进程已经不在了（pid %d），清掉残留的 pid 记录" % pid)
+            try:
+                os.remove(PID_FILE)
+            except OSError:
+                pass
+            return 0
+        if err == ERROR_ACCESS_DENIED:
+            log_error("stop_daemon: OpenProcess 权限不足 pid=%d" % pid)
+            print("没有权限结束 pid %d（Win32 错误码 5）：进程可能属于其他用户或"
+                  "以管理员身份运行。无法确认它是否退出，pid 文件保留。" % pid)
+            return 1
         log_error("stop_daemon: OpenProcess 失败 pid=%d err=%d" % (pid, err))
-        print("打不开 pid %d（Win32 错误码 %d），可能权限不足；pid 文件保留" % (pid, err))
+        print("打不开 pid %d（Win32 错误码 %d），无法确认它是否退出；pid 文件保留"
+              % (pid, err))
         return 1
     try:
-        ok, err = _terminate(h)
+        ok, terr = _terminate(h)
+        if not ok:
+            log_error("stop_daemon: TerminateProcess 失败 pid=%d err=%d" % (pid, terr))
+            print("结束进程失败（Win32 错误码 %d）；pid 文件保留，可以重试一次，"
+                  "或用任务管理器手动结束 pid %d" % (terr, pid))
+            return 1
+        rc = _wait_handle_exit(h, timeout)
     finally:
         kernel32.CloseHandle(h)
-    if not ok:
-        log_error("stop_daemon: TerminateProcess 失败 pid=%d err=%d" % (pid, err))
-        print("结束进程失败（Win32 错误码 %d）；pid 文件保留，可以重试一次，"
-              "或用任务管理器手动结束 pid %d" % (err, pid))
+    if rc == WAIT_OBJECT_0:
+        try:
+            os.remove(PID_FILE)
+        except OSError:
+            pass
+        print("已停止统计：pid %d" % pid)
+        return 0
+    if rc == WAIT_TIMEOUT:
+        log_error("stop_daemon: 已请求结束但 pid=%d %s 秒内未退出" % (pid, timeout))
+        print("已经请求结束，但 pid %d 在 %s 秒内还没退出；无法确认已停止，"
+              "pid 文件保留，稍后再试一次" % (pid, timeout))
         return 1
-    if not _wait_process_exit(pid):
-        log_error("stop_daemon: 已请求结束但 pid=%d 5 秒内未退出" % pid)
-        print("已经请求结束，但 pid %d 5 秒内还没退出；pid 文件保留，稍后再试一次" % pid)
-        return 1
-    try:
-        os.remove(PID_FILE)
-    except OSError:
-        pass
-    print("已停止统计：pid %d" % pid)
-    return 0
+    log_error("stop_daemon: WaitForSingleObject 失败 pid=%d rc=%d" % (pid, rc))
+    print("等待 pid %d 退出时出错（返回码 %d），无法确认已停止；pid 文件保留"
+          % (pid, rc))
+    return 1
 
 
 def main():
