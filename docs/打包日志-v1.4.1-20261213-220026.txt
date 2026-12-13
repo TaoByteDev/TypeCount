@@ -1,0 +1,21 @@
+[22:00:26] == TypeCount 打包开始 ==
+[22:00:26] root = C:\Users\38251\AppData\Local\Temp\TypeCount_repo
+[22:00:26] python = C:\Users\38251\AppData\Local\Programs\Python\Python313\python.exe
+[22:00:26] SkipTests = False ; DryRun = True ; TestTimeoutSec = 600
+[22:00:26] -- 版本检查
+[22:00:26] typecount.py VERSION = 1.4.1
+[22:00:26] TESTS=WOULD_RUN suites=13
+[22:00:26]   would run concurrency_test
+[22:00:26]   would run ui_test
+[22:00:26]   would run tray_test
+[22:00:26]   would run state_test
+[22:00:26]   would run resource_test
+[22:00:26]   would run message_loop_test
+[22:00:26]   would run icon_test
+[22:00:26]   would run preview_test
+[22:00:26]   would run safety_test
+[22:00:26]   would run security_fix_test
+[22:00:26]   would run packaging_test
+[22:00:26]   would run privacy_test
+[22:00:26]   would run soak_test
+[22:00:26] DRY-RUN 结束：未执行测试、未清理目录、未打包

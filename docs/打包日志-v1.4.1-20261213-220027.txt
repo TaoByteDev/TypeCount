@@ -1,0 +1,8 @@
+[22:00:27] == TypeCount 打包开始 ==
+[22:00:27] root = C:\Users\38251\AppData\Local\Temp\TypeCount_repo
+[22:00:27] python = C:\Users\38251\AppData\Local\Programs\Python\Python313\python.exe
+[22:00:27] SkipTests = True ; DryRun = True ; TestTimeoutSec = 600
+[22:00:27] -- 版本检查
+[22:00:27] typecount.py VERSION = 1.4.1
+[22:00:27] TESTS=SKIPPED reason=-SkipTests(DryRun)
+[22:00:27] DRY-RUN 结束：未执行测试、未清理目录、未打包
