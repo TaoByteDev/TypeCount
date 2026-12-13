@@ -106,10 +106,23 @@ def case_concurrent_pause():
             tc.on_key(0x41)
 
     def toggler():
-        # 暂停态各停 2ms，保证一定有一批按键落在暂停窗口里
+        # 先等第一个按键被准入，保证 keys>0；
+        # 再在每个暂停窗口里等到真的丢了键才恢复，保证 dropped>0。
+        # 原来固定 sleep 2ms 的做法有竞态：hammer 可能整批落在一个暂停窗口里，keys=0。
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            with tc.PEND_LOCK:
+                if tc.PEND["keys"] > 0:
+                    break
+            time.sleep(0.0005)
         while not stop.is_set():
             tc.LISTENER.pause()
-            time.sleep(0.002)
+            dropped0 = tc.LISTENER.snapshot()[1]
+            t0 = time.time()
+            while (time.time() - t0) < 0.2:
+                if tc.LISTENER.snapshot()[1] > dropped0:
+                    break
+                time.sleep(0.0005)
             tc.LISTENER.resume()
             time.sleep(0.002)
 
