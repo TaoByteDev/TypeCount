@@ -84,6 +84,9 @@ class SlowLock:
 
 def run_locked(n, slow_ms):
     reset_pend()
+    # v1.3.2 起 admit() 是白名单，只有 listening 才放行；
+    # 这条用例验的是锁，不是状态机，先把状态摆到 listening
+    tc.LISTENER.set(tc.ST_LISTEN)
     real_lock = tc.PEND_LOCK
     if slow_ms:
         tc.PEND_LOCK = SlowLock(real_lock, slow_ms / 1000.0)

@@ -2,7 +2,9 @@
 
 Windows 下的小工具：后台静默记录今天按了多少键（中英文、数字、标点、表情面板全算），每晚 **22:00** 弹一张卡片告诉你今天打了多少。只计数，不记录你打了什么。
 
-当前版本 **v1.3.1**：加了系统托盘和主界面，可以随时暂停/恢复监听，界面上写清当前是「正在监听 / 已暂停 / 初始化中 / 监听异常 / 正在退出」。平时不进 Tk，托盘常驻约 14 MB，打开界面才涨到 20 MB 左右。v1.3.1 只补了长跑测试工具（`tests/soak_test.py`、`tools/mem_watch.py`），业务逻辑没动。
+当前版本 **v1.3.2**：加了系统托盘和主界面，可以随时暂停/恢复监听，界面上写清当前是「正在监听 / 已暂停 / 初始化中 / 监听异常 / 正在退出」。平时不进 Tk，托盘常驻约 14 MB，打开界面才涨到 20 MB 左右。
+
+v1.3.2 修了两个审查问题：监听准入改成白名单（只有「正在监听」才计数，init / error / quitting 期间的按键单独记为 `rejected`，不再混进统计），托盘图标的句柄和窗口在所有失败路径上都能正确回收。
 
 ## 它做什么
 
@@ -11,7 +13,7 @@ Windows 下的小工具：后台静默记录今天按了多少键（中英文、
 - 22:00 自动弹窗：今天总量、与昨天对比、最忙时段、24 小时柱状图、主要在哪个程序里打的；配色跟随系统明暗
 - 托盘图标右键可暂停/恢复监听、查看状态、打开主界面、退出；左键双击打开主界面
 - 关掉主窗口只是收进托盘，统计继续跑；只有托盘「退出程序」才真正结束
-- 暂停期间按的键不算数，也不清空、不删历史；暂停了多少次单独计数（`dropped`），跟「丢数据」区分开
+- 暂停期间按的键不算数，也不清空、不删历史；暂停了多少次单独计数（`dropped`），跟「丢数据」区分开；初始化/异常期间混进来的按键计 `rejected`，同样不入账
 
 ## 怎么用
 
@@ -60,6 +62,8 @@ docs/效果预览.png         22:00 弹窗实拍
 tests/concurrency_test.py 11 个用例：并发丢数 + 报告五条失败/恢复路径
 tests/ui_test.py          10 条界面断言：按钮点击区、复制与回弹、悬停、明暗主题、0/1/4 条应用布局
 tests/soak_test.py        长跑：合成按键走真实 on_key/flush_once 路径，判零丢失 + 内存无漂移
+tests/state_test.py       8 条：五个监听状态的准入、白名单恒等式、多线程状态切换不重不漏
+tests/resource_test.py    8 条：托盘图标/窗口句柄的释放、幂等 stop、三条初始化失败路径
 tests/tray_test.py        15 条断言：状态机、暂停不计数、并发暂停账目闭合、真托盘、托盘失败、
                           钩子启停、界面文字状态、关窗只隐藏、反复开关不重复装钩、数据完整性
 ```
@@ -95,10 +99,12 @@ tests/tray_test.py        15 条断言：状态机、暂停不计数、并发暂
 python tests/concurrency_test.py
 python tests/ui_test.py
 python tests/tray_test.py
+python tests/state_test.py
+python tests/resource_test.py
 python tests/soak_test.py --minutes 2 --kps 5
 ```
 
-四条都预期输出 `RESULT: ALL EXPECTED`、退出码 0。长跑要真泡时间就把 `--minutes` 调大，`--csv` 存采样表：
+六条都预期输出 `RESULT: ALL EXPECTED`、退出码 0。长跑要真泡时间就把 `--minutes` 调大，`--csv` 存采样表：
 
 ```bat
 python tests/soak_test.py --minutes 480 --kps 5 --sample 300 --csv docs/soak-8h.csv

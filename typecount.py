@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-打字统计 TypeCount  v1.3.1
+打字统计 TypeCount  v1.3.2
 ----------------
 后台静默监听全局按键（中文、英文、数字、符号、表情面板全都算），
 每 5 秒把增量落盘，每晚 22:00 弹出「今天打了多少」。
@@ -24,7 +24,7 @@ import threading
 import time
 import traceback
 
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 
 REPORT_HOUR = int(os.environ.get("TYPECOUNT_REPORT_HOUR", "22"))
 FLUSH_SEC = 5.0
@@ -263,7 +263,8 @@ class ListenerState(object):
         self.lock = threading.RLock()
         self.state = ST_INIT
         self.reason = ""
-        self.dropped = 0            # 暂停期间被忽略的按键，不算数据丢失
+        self.dropped = 0            # paused 期间的按键：用户自己按的暂停，主动忽略
+        self.rejected = 0           # init / error / quitting 期间的按键：本来就不该进来
         self.seen = 0               # 进入 admit() 的总次数（含被忽略的）
 
     def get(self):
@@ -284,13 +285,27 @@ class ListenerState(object):
         log_error("listener error: %s" % reason)
 
     def admit(self):
-        """钩子回调进门：给 False 表示这次按键不算数（暂停中）。"""
+        """钩子回调进门：只有 listening 才放行。
+
+        v1.3.2 之前这里只挡 paused / quitting，init 和 error 状态照样入账——
+        钩子装好到状态切到 listening 之间、以及钩子出错之后，按键会被算进来，
+        等于把一个「不可信区间」的按键当成真数据。现在改成白名单：
+        除 listening 之外一律不放行，并且分开记账：
+
+        - paused  ：用户主动暂停，计入 dropped（不算异常，也不算丢数据）
+        - 其余状态：init / error / quitting，计入 rejected（不该发生的输入）
+
+        恒等式：seen == 准入数 + dropped + rejected。
+        """
         with self.lock:
             self.seen += 1
-            if self.state == ST_PAUSED or self.state == ST_QUIT:
+            if self.state == ST_LISTEN:
+                return True
+            if self.state == ST_PAUSED:
                 self.dropped += 1
-                return False
-            return True
+            else:
+                self.rejected += 1
+            return False
 
     def pause(self):
         with self.lock:
@@ -309,6 +324,12 @@ class ListenerState(object):
     def snapshot(self):
         with self.lock:
             return self.state, self.dropped, self.seen
+
+    def counters(self):
+        """四个计数的整体快照，给测试和排查用（snapshot 的三元组签名保持不变）。"""
+        with self.lock:
+            return {"state": self.state, "seen": self.seen,
+                    "dropped": self.dropped, "rejected": self.rejected}
 
 
 LISTENER = ListenerState()
@@ -883,6 +904,8 @@ user32.TrackPopupMenu.argtypes = [ctypes.c_void_p, wt.UINT, ctypes.c_int, ctypes
                                   ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
 user32.DestroyMenu.argtypes = [ctypes.c_void_p]
 user32.DestroyWindow.argtypes = [wt.HWND]
+user32.DestroyIcon.restype = wt.BOOL
+user32.DestroyIcon.argtypes = [ctypes.c_void_p]
 user32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
 user32.SetForegroundWindow.argtypes = [wt.HWND]
 user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
@@ -955,24 +978,56 @@ class Tray(object):
         self.hwnd = None
         self.hicon_ok = None
         self.hicon_paused = None
+        self._own_ok = False          # True 表示这个句柄是 LoadImageW 出来的，归我们销毁
+        self._own_paused = False      # 共享系统图标 / 与 ok 共用同一个句柄时为 False
         self.paused = False
         self.added = False
         self.cls = "TypeCountTrayWnd"
         self._proc = WNDPROC(self._wndproc)   # 必须留引用，回收就崩
 
     # ---- 图标
+    def _free_icons(self):
+        """只销毁自己 LoadImageW 出来的图标句柄，幂等。
+
+        LoadIconW(None, IDI_APPLICATION) 拿到的是全系统共享图标，
+        DestroyIcon 它会影响到别的程序；paused 图标加载失败时会与 ok 共用同一个
+        句柄，也不能销毁两次。所以按「谁创建的谁负责」记账，重复调用也不会出事。
+        """
+        targets = []
+        if self._own_ok and self.hicon_ok:
+            targets.append(self.hicon_ok)
+        if self._own_paused and self.hicon_paused and self.hicon_paused not in targets:
+            targets.append(self.hicon_paused)
+        for h in targets:
+            try:
+                # LoadImageW 的 restype 是 c_void_p，句柄本身就是 c_void_p；
+                # 再套一层 c_void_p() 会抛 "cannot be converted to pointer"
+                user32.DestroyIcon(h if isinstance(h, ctypes.c_void_p)
+                                   else ctypes.c_void_p(h))
+            except Exception:
+                log_error()
+        self.hicon_ok = None
+        self.hicon_paused = None
+        self._own_ok = False
+        self._own_paused = False
+
     def _load_icons(self):
+        self._free_icons()            # 重复 start 时先清掉上一轮，避免句柄累积
         d = assets_dir()
         ok = os.path.join(d, "typecount.ico")
         paused = os.path.join(d, "typecount_paused.ico")
         self.hicon_ok = user32.LoadImageW(None, ok, IMAGE_ICON, 0, 0,
                                           LR_LOADFROMFILE | LR_DEFAULTSIZE)
+        self._own_ok = bool(self.hicon_ok)
         self.hicon_paused = user32.LoadImageW(None, paused, IMAGE_ICON, 0, 0,
                                               LR_LOADFROMFILE | LR_DEFAULTSIZE)
+        self._own_paused = bool(self.hicon_paused)
         if not self.hicon_ok:
             self.hicon_ok = user32.LoadIconW(None, ctypes.c_void_p(IDI_APPLICATION))
+            self._own_ok = False      # 共享系统图标，不归我们销毁
         if not self.hicon_paused:
             self.hicon_paused = self.hicon_ok
+            self._own_paused = False  # 与 ok 同一个句柄，销毁交给 ok 那一份
 
     def _nid(self):
         nid = NOTIFYICONDATAW()
@@ -987,6 +1042,9 @@ class Tray(object):
 
     # ---- 生命周期
     def start(self):
+        """建窗口 → 装图标 → 注册托盘。任何一步失败都不留半初始化状态。"""
+        if self.hwnd or self.added:
+            self.stop()               # 重复 start：先把上一轮清干净
         try:
             hinst = kernel32.GetModuleHandleW(None)
             wc = WNDCLASSW()
@@ -999,20 +1057,26 @@ class Tray(object):
                                                hinst, None)
             if not self.hwnd:
                 log_error("tray window create failed, err=%d" % ctypes.get_last_error())
+                self.stop()
                 return False
             self._load_icons()
+            if not self.hicon_ok:
+                # 两个 .ico 都读不到、连系统兜底图标也拿不到，托盘图标是空的
+                log_error("tray icon load failed, err=%d" % ctypes.get_last_error())
+                self.stop()           # 窗口 + 已加载的图标一起回收
+                return False
             nid = self._nid()
             ctypes.set_last_error(0)
             if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
                 log_error("Shell_NotifyIcon(NIM_ADD) failed, err=%d"
                           % ctypes.get_last_error())
-                user32.DestroyWindow(self.hwnd)
-                self.hwnd = None
+                self.stop()           # 图标 + 窗口一起回收
                 return False
             self.added = True
             return True
         except Exception:
             log_error()
+            self.stop()
             return False
 
     def set_paused(self, paused):
@@ -1023,7 +1087,7 @@ class Tray(object):
         return bool(shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid)))
 
     def stop(self):
-        """删图标 + 销毁窗口，可重复调用。"""
+        """删图标 + 销毁窗口 + 释放图标句柄，可重复调用。"""
         if self.added:
             try:
                 nid = self._nid()
@@ -1037,6 +1101,7 @@ class Tray(object):
             except Exception:
                 log_error()
             self.hwnd = None
+        self._free_icons()
 
     # ---- 菜单
     def _menu(self):
