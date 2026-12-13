@@ -147,3 +147,45 @@ python tests/soak_test.py --minutes 2 --kps 5
 python tests/soak_test.py --minutes 480 --kps 5 --sample 300 --csv docs/soak-8h.csv
 python tools/mem_watch.py --pid <pid> --minutes 60 --csv docs/real-1h.csv
 ```
+## 装到 Windows（v1.4.1 安装版）
+
+`TypeCount_Setup.exe` 是自解压的 Inno Setup 安装器，装的是 PyInstaller onedir 包，**不需要 Python**。
+
+- 默认装到 `%LOCALAPPDATA%\Programs\TypeCount`，当前用户权限，不弹 UAC
+- 开始菜单快捷方式默认建，桌面快捷方式要勾「创建桌面快捷方式」
+- 「开机自启」是可选任务，装完可在托盘菜单里随时关
+- 统计数据和程序分开：数据在 `%LOCALAPPDATA%\TypeCount\`，升级、重装、卸载程序都不会碰它
+- 装完可以勾「立即启动 TypeCount」
+
+静默安装：`TypeCount_Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=install.log`
+
+## 卸载
+
+「设置 → 应用 → TypeCount → 卸载」，或者跑安装目录里的 `unins000.exe`。
+
+卸载前程序会问一次**要不要连统计数据一起删**，默认「否」。选「否」时只删程序目录、快捷方式和自启动项，`%LOCALAPPDATA%\TypeCount\stats.json` 原样留着，下次装回来接着算。
+
+彻底清干净：卸载后手动删 `%LOCALAPPDATA%\TypeCount`。
+
+## 隐私（安装版补充）
+
+- 只统计按键**次数**，不记录键值、不记录窗口标题、不读剪贴板、不截屏
+- 没有网络代码：打包产物里没有 `socket`/`ssl`/`urllib`/`requests`，`tests/privacy_test.py` 每次构建都会扫一遍
+- 没有遥测、没有广告、没有自动更新
+- `stats.json` 只有 5 个字段（日期、按键数、活跃秒数、程序数、小时分布之类），schema 清洗会把多余字段丢掉
+- 数据目录用 `icacls` 收紧到当前用户（去 Everyone 继承），日志只写 pid、错误码、路径
+
+## 打包
+
+```bat
+pwsh -NoProfile -ExecutionPolicy Bypass -File packaging\build.ps1
+```
+
+默认先跑 13 套测试，任一套失败就停下不出包；`-SkipTests` 才跳过（日志会留 `TESTS=SKIPPED`），`-DryRun` 只看计划不打包。产物在 `dist-installer\`，旧包自动备份到 `dist-installer.prev-<时间戳>\`，两份并存。
+
+## 文档
+
+- `docs/审计-v1.4.1-通宵冲刺.md` —— 全项目审计，按严重程度分级
+- `docs/安装测试-v1.4.1-*.txt` —— 安装器逐项验证
+- `docs/长跑数据核验-v1.4.1.md` —— 8 小时长跑与 CSV 一致性
+- `docs/送审须知.md` —— 送审版本与复跑命令

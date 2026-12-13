@@ -1,13 +1,21 @@
 ﻿# TypeCount 一键打包脚本（候选版，不发布）
-# 用法：powershell -ExecutionPolicy Bypass -File packaging\build.ps1
+# 用法：pwsh -NoProfile -ExecutionPolicy Bypass -File packaging\build.ps1
+#       pwsh -File packaging\build.ps1 -SkipTests      # 明确跳过测试（会在日志里留 SKIPPED 标记）
+#       pwsh -File packaging\build.ps1 -DryRun         # 只做检查与测试计划，不打包
 # 产物：dist\TypeCount\（onedir）  dist-installer\TypeCount_Setup.exe
+#
+# 注意：本文件必须保存为 UTF-8 with BOM，否则 Windows PowerShell 5.1 会按 ANSI 解码中文。
 param(
     [string]$Python = "C:\Users\38251\AppData\Local\Programs\Python\Python313\python.exe",
     [string]$Iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [switch]$DryRun,
+    [int]$TestTimeoutSec = 600
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "lib\Exec.ps1")
+
 $root = Split-Path -Parent $PSScriptRoot
 $logDir = Join-Path $root "docs"
 $log = Join-Path $logDir ("打包日志-v1.4.1-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".txt")
@@ -22,22 +30,89 @@ function Log($msg) {
 Log "== TypeCount 打包开始 =="
 Log "root = $root"
 Log "python = $Python"
+Log "SkipTests = $SkipTests ; DryRun = $DryRun ; TestTimeoutSec = $TestTimeoutSec"
 if (-not (Test-Path $Python)) { throw "找不到 Python: $Python" }
-if (-not (Test-Path $Iscc)) { throw "找不到 ISCC: $Iscc" }
 
 # 0) 语法与版本
 Log "-- 版本检查"
 $src = Get-Content (Join-Path $root "typecount.py") -Raw -Encoding utf8
 if ($src -match '(?m)^VERSION = "([^"]+)"') { $ver = $Matches[1] } else { throw "读不到 VERSION" }
 Log "typecount.py VERSION = $ver"
-& $Python -m py_compile (Join-Path $root "typecount.py")
-Log "py_compile rc = $LASTEXITCODE"
+
+# 0.5) 测试关卡：默认必须跑；只有显式 -SkipTests 才跳过，且留 SKIPPED 标记
+$suites = @(
+    @{ Name = "concurrency_test"; Args = @("tests\concurrency_test.py") },
+    @{ Name = "ui_test"; Args = @("tests\ui_test.py") },
+    @{ Name = "tray_test"; Args = @("tests\tray_test.py") },
+    @{ Name = "state_test"; Args = @("tests\state_test.py") },
+    @{ Name = "resource_test"; Args = @("tests\resource_test.py") },
+    @{ Name = "message_loop_test"; Args = @("tests\message_loop_test.py") },
+    @{ Name = "icon_test"; Args = @("tests\icon_test.py") },
+    @{ Name = "preview_test"; Args = @("tests\preview_test.py") },
+    @{ Name = "safety_test"; Args = @("tests\safety_test.py") },
+    @{ Name = "security_fix_test"; Args = @("tests\security_fix_test.py") },
+    @{ Name = "packaging_test"; Args = @("tests\packaging_test.py") },
+    @{ Name = "privacy_test"; Args = @("tests\privacy_test.py") },
+    @{ Name = "soak_test"; Args = @("tests\soak_test.py", "--minutes", "1") }
+)
+$testFail = @()
+$testPass = 0
+$testSkipped = $false
+
+if ($DryRun) {
+    if ($SkipTests) {
+        Log "TESTS=SKIPPED reason=-SkipTests(DryRun)"
+    } else {
+        Log ("TESTS=WOULD_RUN suites={0}" -f $suites.Count)
+        foreach ($s in $suites) { Log ("  would run " + $s.Name) }
+    }
+    Log "DRY-RUN 结束：未执行测试、未清理目录、未打包"
+    exit 0
+}
+
+if ($SkipTests) {
+    $testSkipped = $true
+    Log "!! TESTS=SKIPPED reason=-SkipTests —— 本次构建没有运行任何测试，产物不视为已验证"
+} else {
+    Log ("TESTS=RUN suites={0} timeout={1}s" -f $suites.Count, $TestTimeoutSec)
+    & $Python -m py_compile (Join-Path $root "typecount.py")
+    if ($LASTEXITCODE -ne 0) { throw "py_compile 失败 rc=$LASTEXITCODE" }
+    Log "py_compile rc = 0"
+    Push-Location $root
+    try {
+        foreach ($s in $suites) {
+            $r = Invoke-Child -FilePath $Python -Arguments $s.Args -TimeoutSec $TestTimeoutSec
+            foreach ($line in ($r.Output -split "`r?`n")) { if ($line) { Add-Content -Path $log -Value ("    " + $line) -Encoding utf8 } }
+            if ($r.Error) { foreach ($line in ($r.Error -split "`r?`n")) { if ($line) { Add-Content -Path $log -Value ("  E " + $line) -Encoding utf8 } } }
+            $ok = (-not $r.TimedOut) -and ($r.ExitCode -eq 0) -and ($r.Output -match 'ALL EXPECTED')
+            $verdict = if ($r.TimedOut) { "TIMEOUT" } elseif ($r.ExitCode -ne 0) { "FAIL" } elseif ($ok) { "PASS" } else { "NO-RESULT" }
+            Log ("TEST {0} rc={1} timedout={2} elapsed={3}s -> {4}" -f $s.Name, $r.ExitCode, $r.TimedOut, $r.ElapsedSeconds, $verdict)
+            if ($ok) { $testPass++ } else { $testFail += [pscustomobject]@{ Name = $s.Name; Rc = $r.ExitCode; TimedOut = $r.TimedOut; Verdict = $verdict } }
+        }
+    } finally { Pop-Location }
+    Log ("TESTS=SUMMARY pass={0} fail={1} skipped=False" -f $testPass, $testFail.Count)
+    if ($testFail.Count -gt 0) {
+        $names = ($testFail | ForEach-Object { "{0}({1})" -f $_.Name, $_.Verdict }) -join ", "
+        throw ("测试未通过，停止打包：" + $names)
+    }
+}
+
+if (-not (Test-Path $Iscc)) { throw "找不到 ISCC: $Iscc" }
 
 # 1) 清旧产物
 Log "-- 清理 build / dist / dist-installer"
-foreach ($d in @("build", "dist", "dist-installer")) {
+foreach ($d in @("build", "dist")) {
     $p = Join-Path $root $d
     if (Test-Path $p) { Remove-Item $p -Recurse -Force }
+}
+# 旧安装包不删：保留「唯一可用的一份」是硬要求，新版写入新目录再并列保留
+$oldSetupDir = Join-Path $root "dist-installer"
+if (Test-Path (Join-Path $oldSetupDir "TypeCount_Setup.exe")) {
+    $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+    $keepDir = Join-Path $root ("dist-installer.prev-" + $stamp)
+    New-Item -ItemType Directory -Force $keepDir | Out-Null
+    Copy-Item (Join-Path $oldSetupDir "TypeCount_Setup.exe") $keepDir -Force
+    Log ("旧安装包已备份到 " + $keepDir)
 }
 
 # 2) PyInstaller onedir
@@ -65,7 +140,6 @@ Log ("TypeCount.exe 大小 = {0:N0} 字节" -f (Get-Item $exe).Length)
 Log "-- 包内容审计"
 $dist = Join-Path $root "dist\TypeCount"
 
-# 先剪掉 Tcl 的调试/网络脚本包，程序用不到
 $prune = @("_internal\tcl8\8.6\tcltest-2.5.8.tm", "_internal\tcl8\8.6\http-2.9.8.tm")
 foreach ($rel in $prune) {
     $f = Join-Path $dist $rel
@@ -75,7 +149,6 @@ foreach ($rel in $prune) {
 $all = Get-ChildItem $dist -Recurse -File
 $bad = $all | Where-Object {
     $rel = $_.FullName.Substring($dist.Length + 1)
-    # PyInstaller 自带的 base_library.zip 属于运行时必需，放行
     if ($rel -eq "_internal\base_library.zip") { return $false }
     ($_.Name -match '^(test_.*|.*_test)$') -or
     ($rel -match '\\(tests|tools|docs|packaging)\\') -or
@@ -98,6 +171,7 @@ if (-not (Test-Path $setup)) { throw "没有生成 TypeCount_Setup.exe" }
 $sha = (Get-FileHash $setup -Algorithm SHA256).Hash
 Log ("TypeCount_Setup.exe 大小 = {0:N0} 字节" -f (Get-Item $setup).Length)
 Log "SHA-256 = $sha"
+if ($testSkipped) { Log "TESTS=SKIPPED reason=-SkipTests（产物未经验证）" } else { Log ("TESTS=RUN pass={0}/{1}" -f $testPass, $suites.Count) }
 
 Log "== 打包完成 =="
 Log "日志文件 = $log"

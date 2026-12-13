@@ -466,8 +466,21 @@ def cmdline_is_ours(cmdline):
 
     `python -c "import typecount"`、`python other.py typecount` 这类只是
     「碰巧含这个词」，拆词后没有脚本路径参数，一律不算。
+
+    v1.4.1 通宵冲刺补充：`python -m typecount` 这种以模块方式启动的，
+    命令行里根本没有脚本路径，只有 `-m` 后面跟模块名。以前这种进程会被判成
+    「不是我们的」，于是 --stop 会把还活着的统计进程当成 pid 复用、删掉 pid
+    记录走人——进程还在跑，记录却没了。这里把 `-m typecount` 也认作自己。
     """
-    return any(_owns_script_token(t) for t in _cmdline_tokens(cmdline))
+    toks = _cmdline_tokens(cmdline)
+    for i, t in enumerate(toks):
+        if _owns_script_token(t):
+            return True
+        bare = (t or "").strip().strip('"').lower()
+        if bare == "typecount" and i > 0 and \
+                (toks[i - 1] or "").strip().strip('"').lower() == "-m":
+            return True
+    return False
 
 
 OURS, NOT_OURS, UNKNOWN, GONE = "ours", "not_ours", "unknown", "gone"

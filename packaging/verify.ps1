@@ -1,8 +1,9 @@
-﻿# TypeCount 安装包验证脚本（候选版）
+# TypeCount 安装包验证脚本（候选版）
 # 全程不注入键盘、不碰 8 小时长跑（pid 47108）的数据目录，只用 TYPECOUNT_DIR 隔离。
 # 用法：pwsh -NoProfile -ExecutionPolicy Bypass -File packaging\verify.ps1
 
 $ErrorActionPreference = "Stop"
+$PSNativeCommandUseErrorActionPreference = $false   # icacls 非零退出不该中断整个验证
 $root = Split-Path -Parent $PSScriptRoot
 $setup = Join-Path $root "dist-installer\TypeCount_Setup.exe"
 $work = Join-Path $root "build_test"
@@ -15,9 +16,16 @@ function Case($name, $ok, $detail) {
     $script:results += [pscustomobject]@{ Name = $name; Result = $tag; Detail = $detail }
     Say ("[{0}] {1} :: {2}" -f $tag, $name, $detail)
 }
+. (Join-Path $PSScriptRoot "lib\Exec.ps1")
+
+# 统一入口：一定有超时，超时杀整棵进程树，超时与失败分开记。
+# 返回对象的 ExitCode 在超时情况下是 $null —— 这是刻意的，不能拿 0 冒充。
 function Run($exe, $argList, $timeoutSec = 180) {
-    $p = Start-Process -FilePath $exe -ArgumentList $argList -PassThru -Wait -WindowStyle Hidden
-    return $p.ExitCode
+    return Invoke-Child -FilePath $exe -Arguments $argList -TimeoutSec $timeoutSec
+}
+function RcText($r) {
+    if ($r.TimedOut) { return "TIMEOUT($($r.ElapsedSeconds)s)" }
+    return "rc=$($r.ExitCode)"
 }
 
 New-Item -ItemType Directory -Force (Split-Path $report) | Out-Null
@@ -47,14 +55,14 @@ $dataKeep = Join-Path $work "data_keep"
 $installLog = Join-Path $work "install1.log"
 
 # ---------- T3 全新安装（含空格与非 ASCII 路径） ----------
-$rc = Run $setup @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "`"/LOG=$installLog`"", "`"/DIR=$appDir`"", "/TASKS=desktopicon")
+$rc = Run $setup @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/LOG=$installLog", "/DIR=$appDir", "/TASKS=desktopicon")
 $files = @("TypeCount.exe", "TypeCount_Start.vbs", "unins000.exe")
 $allThere = $true
 foreach ($f in $files) { if (-not (Test-Path (Join-Path $appDir $f))) { $allThere = $false } }
 $internal = Test-Path (Join-Path $appDir "_internal\python313.dll")
 $startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\TypeCount\TypeCount.lnk"
 $desktop = Join-Path ([Environment]::GetFolderPath("Desktop")) "TypeCount.lnk"
-Case "T3 全新安装（空格+中文路径）" (($rc -eq 0) -and $allThere -and $internal) ("rc=$rc files=$allThere internal=$internal")
+Case "T3 全新安装（空格+中文路径）" ((-not $rc.TimedOut) -and ($rc.ExitCode -eq 0) -and $allThere -and $internal) ((RcText $rc) + " files=$allThere internal=$internal")
 Case "T3b 开始菜单快捷方式" (Test-Path $startMenu) $startMenu
 Case "T3c 桌面快捷方式（勾选任务）" (Test-Path $desktop) $desktop
 
@@ -99,19 +107,49 @@ $after = (Get-FileHash (Join-Path $dataKeep "stats.json")).Hash
 Case "T6b 用户已有数据未被覆盖" ($after -eq $seedHash) ("hashSame=" + ($after -eq $seedHash))
 
 # ---------- T7 重复安装 ----------
-$rc2 = Run $setup @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "`"/LOG=$(Join-Path $work 'install2.log')`"", "`"/DIR=$appDir`"", "/TASKS=desktopicon")
+$rc2 = Run $setup @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/LOG=$(Join-Path $work 'install2.log')", "/DIR=$appDir", "/TASKS=desktopicon")
 $stillOk = (Test-Path (Join-Path $appDir "TypeCount.exe")) -and (Test-Path (Join-Path $appDir "_internal\python313.dll"))
-Case "T7 重复安装同目录" (($rc2 -eq 0) -and $stillOk) ("rc=$rc2 files=$stillOk")
+Case "T7 重复安装同目录" ((-not $rc2.TimedOut) -and ($rc2.ExitCode -eq 0) -and $stillOk) ((RcText $rc2) + " files=$stillOk")
 
 # ---------- T8 开机自启任务 ----------
-$rc3 = Run $setup @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "`"/LOG=$(Join-Path $work 'install3.log')`"", "`"/DIR=$appDir`"", "/TASKS=autostart")
+$rc3 = Run $setup @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/LOG=$(Join-Path $work 'install3.log')", "/DIR=$appDir", "/TASKS=autostart")
 $startupLnk = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup\TypeCount.lnk"
 $sc = $null
 if (Test-Path $startupLnk) {
     $ws = New-Object -ComObject WScript.Shell
     $sc = $ws.CreateShortcut($startupLnk)
 }
-Case "T8 开机自启快捷方式" (($rc3 -eq 0) -and (Test-Path $startupLnk) -and ($sc.TargetPath -match 'wscript')) ("rc=$rc3 lnk=" + (Test-Path $startupLnk) + " target=" + $(if ($sc) { $sc.TargetPath } else { "" }))
+Case "T8 开机自启快捷方式" ((-not $rc3.TimedOut) -and ($rc3.ExitCode -eq 0) -and (Test-Path $startupLnk) -and ($sc.TargetPath -match 'wscript')) ((RcText $rc3) + " lnk=" + (Test-Path $startupLnk) + " target=" + $(if ($sc) { $sc.TargetPath } else { "" }))
+
+# ---------- T13 GUI 启动（真窗口，真托盘） ----------
+# 不用 SendInput：只验证进程、窗口标题、pid 文件，不往任何窗口打字。
+$env:TYPECOUNT_START_HIDDEN = "0"
+$gui = Start-Process -FilePath $exe -PassThru
+$title = ""
+$deadline = (Get-Date).AddSeconds(25)
+while ((Get-Date) -lt $deadline) {
+    Start-Sleep -Milliseconds 400
+    $gui.Refresh()
+    if ($gui.HasExited) { break }
+    if ($gui.MainWindowTitle) { $title = $gui.MainWindowTitle; break }
+}
+$guiAlive = -not $gui.HasExited
+Case "T13 GUI 启动并出窗口" ($guiAlive -and ($title -match '打字统计')) ("alive=$guiAlive title='$title' pid=" + $gui.Id)
+
+# ---------- T14 重复启动不产生第二实例 ----------
+$second = Start-Process -FilePath $exe -PassThru
+[void]$second.WaitForExit(20000)
+Start-Sleep -Seconds 2
+$samePath = Get-Process TypeCount -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }
+$count = ($samePath | Measure-Object).Count
+Case "T14 重复启动只有一个实例" (($count -eq 1) -and $second.HasExited) ("instances=$count secondExited=" + $second.HasExited + " secondRc=" + $(if ($second.HasExited) { $second.ExitCode } else { "running" }))
+
+# GUI 跑着的时候数据目录应当有 pid 记录，且卸载前的 --stop 能收掉它
+$stop2 = Start-Process -FilePath $exe -ArgumentList "--stop" -PassThru
+[void]$stop2.WaitForExit(20000)
+Start-Sleep -Seconds 3
+$guiGone = $gui.HasExited
+Case "T15 GUI 退出后无残留进程" ($guiGone -and ($stop2.ExitCode -eq 0)) ("guiExited=$guiGone stopRc=" + $stop2.ExitCode)
 
 # ---------- T9 卸载并保留数据 ----------
 & (Join-Path $appDir "unins000.exe") /VERYSILENT /SUPPRESSMSGBOXES /NORESTART | Out-Null
@@ -138,11 +176,11 @@ try {
     }
     New-Item -ItemType Directory -Force $realData | Out-Null
     [System.IO.File]::WriteAllText((Join-Path $realData "stats.json"), '{"probe":1}')
-    $rcI = Run $setup @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "`"/LOG=$(Join-Path $work 'install4.log')`"", "`"/DIR=$appDir`"", "/TASKS=")
+    $rcI = Run $setup @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/LOG=$(Join-Path $work 'install4.log')", "/DIR=$appDir", "/TASKS=")
     & (Join-Path $appDir "unins000.exe") /VERYSILENT /SUPPRESSMSGBOXES /NORESTART "/DELETEDATA=1" | Out-Null
     Start-Sleep -Seconds 6
     $dataGone = -not (Test-Path $realData)
-    Case "T10 卸载时选择删除数据" (($rcI -eq 0) -and $dataGone) ("installRc=$rcI dataGone=$dataGone")
+    Case "T10 卸载时选择删除数据" ((-not $rcI.TimedOut) -and ($rcI.ExitCode -eq 0) -and $dataGone) ("install" + (RcText $rcI) + " dataGone=$dataGone")
 } finally {
     if ($moved) {
         if (Test-Path $realData) { Remove-Item $realData -Recurse -Force }
@@ -164,6 +202,17 @@ Say "--- DLL 清单 ---"
 $dlls | ForEach-Object { Say ("  " + $_.FullName.Substring($dist.Length + 1) + "  " + $_.Length) }
 $suspect = $dlls | Where-Object { $_.Name -match '^(adb|sqlite3|libcrypto|libssl|curl)' }
 Case "T11b 无多余网络/调试 DLL" (-not $suspect) ("suspect=" + ($suspect.Name -join ","))
+
+# ---------- T12 子进程超时控制（Run() 的行为本身） ----------
+$pwshExe = (Get-Command pwsh -ErrorAction SilentlyContinue)
+if (-not $pwshExe) { $pwshExe = (Get-Command powershell).Source } else { $pwshExe = $pwshExe.Source }
+$t0 = Get-Date
+$slow = Run $pwshExe @("-NoProfile", "-Command", "Start-Sleep -Seconds 60") 2
+$elapsed = ((Get-Date) - $t0).TotalSeconds
+$stillThere = $false
+Case "T12a 超时能杀掉子进程" (($slow.TimedOut -eq $true) -and ($elapsed -lt 20) -and ($null -eq $slow.ExitCode)) ("timedOut=$($slow.TimedOut) exitCode=$($slow.ExitCode) elapsed=" + [math]::Round($elapsed, 1) + "s")
+$fast = Run $pwshExe @("-NoProfile", "-Command", "exit 7") 60
+Case "T12b 正常退出返回真实退出码" ((-not $fast.TimedOut) -and ($fast.ExitCode -eq 7)) ("timedOut=$($fast.TimedOut) exitCode=$($fast.ExitCode)")
 
 # ---------- 汇总 ----------
 Say ""
