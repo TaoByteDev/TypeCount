@@ -2,7 +2,7 @@
 
 Windows 下的小工具：后台静默记录今天按了多少键（中英文、数字、标点、表情面板全算），每晚 **22:00** 弹一张卡片告诉你今天打了多少。只计数，不记录你打了什么。
 
-当前版本 **v1.3.0**：加了系统托盘和主界面，可以随时暂停/恢复监听，界面上写清当前是「正在监听 / 已暂停 / 初始化中 / 监听异常 / 正在退出」。平时不进 Tk，托盘常驻约 14 MB，打开界面才涨到 20 MB 左右。
+当前版本 **v1.3.1**：加了系统托盘和主界面，可以随时暂停/恢复监听，界面上写清当前是「正在监听 / 已暂停 / 初始化中 / 监听异常 / 正在退出」。平时不进 Tk，托盘常驻约 14 MB，打开界面才涨到 20 MB 左右。v1.3.1 只补了长跑测试工具（`tests/soak_test.py`、`tools/mem_watch.py`），业务逻辑没动。
 
 ## 它做什么
 
@@ -53,11 +53,13 @@ assets/typecount_paused.ico  托盘图标：暂停态
 看今天统计.vbs            立刻弹统计卡片
 关闭后台统计.bat          按 pid 精确停止，不误杀其他 Python 程序
 tools/make_icons.py       离线生成上面两个 ico（开发时跑一次，运行时不依赖 Pillow）
-docs/开发历程.md          需求、架构、踩坑记录、v1.1 ~ v1.3.0 修改与测试
+tools/mem_watch.py        只读采样某个正在运行的进程内存，量真实驻留
+docs/开发历程.md          需求、架构、踩坑记录、v1.1 ~ v1.3.1 修改与测试
 docs/送审须知.md          给审查方的导读
 docs/效果预览.png         22:00 弹窗实拍
 tests/concurrency_test.py 11 个用例：并发丢数 + 报告五条失败/恢复路径
 tests/ui_test.py          10 条界面断言：按钮点击区、复制与回弹、悬停、明暗主题、0/1/4 条应用布局
+tests/soak_test.py        长跑：合成按键走真实 on_key/flush_once 路径，判零丢失 + 内存无漂移
 tests/tray_test.py        15 条断言：状态机、暂停不计数、并发暂停账目闭合、真托盘、托盘失败、
                           钩子启停、界面文字状态、关窗只隐藏、反复开关不重复装钩、数据完整性
 ```
@@ -93,6 +95,12 @@ tests/tray_test.py        15 条断言：状态机、暂停不计数、并发暂
 python tests/concurrency_test.py
 python tests/ui_test.py
 python tests/tray_test.py
+python tests/soak_test.py --minutes 2 --kps 5
 ```
 
-三个都预期输出 `RESULT: ALL EXPECTED`、退出码 0。
+四条都预期输出 `RESULT: ALL EXPECTED`、退出码 0。长跑要真泡时间就把 `--minutes` 调大，`--csv` 存采样表：
+
+```bat
+python tests/soak_test.py --minutes 480 --kps 5 --sample 300 --csv docs/soak-8h.csv
+python tools/mem_watch.py --pid <pid> --minutes 60 --csv docs/real-1h.csv
+```
