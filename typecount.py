@@ -332,30 +332,40 @@ def read_pid_record():
     try:
         if not os.path.exists(PID_FILE):
             return {"pid": None, "created": None, "state": PID_MISSING}
-        with open(PID_FILE, "r", encoding="ascii", errors="ignore") as f:
-            raw = f.read()
+        with open(PID_FILE, "rb") as f:
+            raw_bytes = f.read()
     except Exception:
         return {"pid": None, "created": None, "state": PID_INVALID}
 
-    # 末尾单个换行是正常的（写文件时行尾），其余空行一律算损坏
-    text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    # 严格 ASCII：一个非 ASCII 字节都不放过，不能用 errors="ignore" 悄悄丢——
+    # 丢掉坏字节很可能正好把「12xx34」读成合法的 pid。
+    try:
+        text = raw_bytes.decode("ascii")
+    except Exception:
+        return {"pid": None, "created": None, "state": PID_INVALID}
+
+    # Windows 的 CRLF 算正常换行；孤立 CR（没有紧跟 LF）算损坏
+    if "\r" in text.replace("\r\n", ""):
+        return {"pid": None, "created": None, "state": PID_INVALID}
+    text = text.replace("\r\n", "\n")
     if text.endswith("\n"):
-        text = text[:-1]
+        text = text[:-1]              # 文件末尾允许一个换行
     if not text:
         return {"pid": None, "created": None, "state": PID_INVALID}
     lines = text.split("\n")
-    first = lines[0].strip()
-    if not PID_RE.match(first):
+
+    # 注意：这里不 strip。首尾空格、制表符都靠正则整串匹配挡掉
+    if not PID_RE.match(lines[0]):
         return {"pid": None, "created": None, "state": PID_INVALID}
-    pid = int(first)
+    pid = int(lines[0])
     if pid <= 0:
         return {"pid": None, "created": None, "state": PID_INVALID}
     if len(lines) == 1:
         return {"pid": pid, "created": None, "state": PID_LEGACY}
     if len(lines) > 2:
         return {"pid": pid, "created": None, "state": PID_INVALID}    # 第三行及之后
-    if not lines[1].strip() or not CREATED_RE.match(lines[1].strip()):
-        return {"pid": pid, "created": None, "state": PID_INVALID}    # 空行 / 非法字符
+    if not CREATED_RE.match(lines[1]):
+        return {"pid": pid, "created": None, "state": PID_INVALID}    # 空行 / 空格 / 非法字符
     created = float(lines[1])
     if not _valid_created(created):
         return {"pid": pid, "created": None, "state": PID_INVALID}

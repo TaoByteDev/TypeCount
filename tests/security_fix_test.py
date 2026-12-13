@@ -684,6 +684,87 @@ if pidG:
     check("恢复正常记录后停止 rc=0", rc == 0, "rc=%s" % rc)
     check("恢复正常记录后进程退出", goneG, "rc=%s" % childG.poll())
 
+# ------------------------------------------------ 严格字节校验：空格 / 制表符 / 非 ASCII
+print("== 严格字节校验 ==")
+childH = spawn(["typecount.py", "--headless"])
+pidH = None
+for _ in range(50):
+    time.sleep(0.2)
+    r = tc.read_pid_record()
+    if r["state"] == tc.PID_OK and tc._process_created_epoch(r["pid"]) is not None:
+        pidH = r["pid"]
+        break
+check("字节用例守护进程起来", pidH is not None, str(pidH))
+
+
+def write_bytes(body_bytes):
+    with open(tc.PID_FILE, "wb") as f:
+        f.write(body_bytes)
+
+
+if pidH:
+    good_h = int(tc._process_created_epoch(pidH))
+    H = str(pidH)
+    C = str(good_h)
+
+    def log_size():
+        return os.path.getsize(tc.LOG_FILE) if os.path.exists(tc.LOG_FILE) else 0
+
+    def expect_invalid(name, body_bytes, want_rc):
+        """损坏记录：解析必须 invalid、stop 返回 want_rc、不抛异常、不杀进程、留文件、写日志。"""
+        write_bytes(body_bytes)
+        r = tc.read_pid_record()
+        ok_state = r["state"] == tc.PID_INVALID
+        before = log_size()
+        rc, raised = call_stop()
+        grew = log_size() > before
+        kept = os.path.exists(tc.PID_FILE)
+        alive_now = alive(pidH)
+        check(name + "→INVALID", ok_state, r["state"])
+        check(name + "→rc=%d" % want_rc, rc == want_rc, "rc=%s" % rc)
+        check(name + "→不抛异常", not raised)
+        check(name + "→不改动进程", alive_now)
+        check(name + "→记录保留", kept)
+        check(name + "→日志有记录", grew)
+
+    # PID 前有空格
+    expect_invalid("pid前空格", (" %s\n%s" % (H, C)).encode(), 2)
+    # PID 后有空格
+    expect_invalid("pid后空格", ("%s \n%s" % (H, C)).encode(), 2)
+    # PID 含制表符
+    expect_invalid("pid含制表符", ("12\t%s\n%s" % (H, C)).encode(), 2)
+    # 创建时间前后有空格
+    expect_invalid("created前空格", ("%s\n %s" % (H, C)).encode(), 1)
+    expect_invalid("created后空格", ("%s\n%s " % (H, C)).encode(), 1)
+    # PID 中间夹非法字节（NUL）
+    expect_invalid("pid夹NUL", (H[:1] + "\x00" + H[1:] + "\n" + C).encode(), 2)
+    # 创建时间中间夹非法字节
+    expect_invalid("created夹NUL", ("%s\n%s\x000" % (H, C)).encode(), 1)
+    # 文件含非 ASCII 字节（0xFF 解码失败）
+    expect_invalid("非ASCII字节", (H + "\n" + C).encode() + b"\xff", 2)
+    # 非 ASCII 字节冒充数字（全角数字，UTF-8 编码后必然含高字节 → 直接 decode 失败）
+    expect_invalid("全角数字", ("%s\n%s" % (H, "１２３")).encode("utf-8"), 2)
+
+    # 正常格式必须能过
+    write_bytes(("%s\r\n%s\r\n" % (H, C)).encode())
+    check("CRLF 正常→ok", tc.read_pid_record()["state"] == tc.PID_OK)
+    write_bytes(("%s\n%s\n" % (H, C)).encode())
+    check("LF 正常→ok", tc.read_pid_record()["state"] == tc.PID_OK)
+    check("LF 正常→pid对得上", tc.read_pid_record()["pid"] == pidH)
+    check("LF 正常→created对得上", abs(tc.read_pid_record()["created"] - good_h) < 1)
+
+    # 正常记录仍然是能停掉的（说明前面的损坏用例没有把守护进程弄死）
+    check("字节用例结束前进程仍活", alive(pidH))
+    rc, raised = call_stop()
+    goneH = False
+    for _ in range(50):
+        if childH.poll() is not None:
+            goneH = True
+            break
+        time.sleep(0.1)
+    check("正常记录停止 rc=0", rc == 0, "rc=%s" % rc)
+    check("正常记录进程退出", goneH, "rc=%s" % childH.poll())
+
 # ------------------------------------------------ ACL：逐条核对每个账户
 print("== ACL 已存在文件 ==")
 if os.name == "nt":
