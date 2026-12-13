@@ -271,35 +271,89 @@ def ensure_data_dir():
 def _write_pid():
     """pid 文件两行：第一行 pid，第二行进程创建时间。
 
-    保留第一行是 pid 的写法，是为了老的关闭脚本还能按老格式读；
+    第一行是 pid 的老写法，是为了老的关闭脚本还能按老格式读；
     第二行给「这个 pid 还是不是原来那个进程」做校验。
+
+    v1.4.1 第六轮起：拿不到自己的创建时间就**不写** pid 文件。
+    宁可让关闭脚本找不到记录，也不留一份「无法确认身份」的旧格式文件——
+    旧格式是没法安全结束进程的（见 read_pid_record/stop_daemon）。
     """
     try:
         ensure_data_dir()
         created = _process_created_epoch(os.getpid())
-        body = str(os.getpid())
-        if created:
-            body += "\n%d" % int(created)
+        if not _valid_created(created):
+            log_error("_write_pid: 读不到本进程创建时间，按保守策略不写 pid 记录")
+            return False
+        body = "%d\n%d" % (os.getpid(), int(created))
         tmp = PID_FILE + ".tmp"
         with open(tmp, "w", encoding="ascii") as f:
             f.write(body)
         os.replace(tmp, PID_FILE)
+        return True
     except Exception:
         log_error()
+        return False
+
+
+PID_OK, PID_LEGACY, PID_INVALID, PID_MISSING = "ok", "legacy", "invalid", "missing"
+
+
+def _valid_created(v):
+    """创建时间必须是有限的正数，0 / None / NaN / inf 都不算。"""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    try:
+        return math.isfinite(v) and v > 0
+    except Exception:
+        return False
+
+
+def read_pid_record():
+    """读 pid 文件，返回 {"pid", "created", "state"}。
+
+    state 四种：
+      ok      —— 两行，创建时间是有效正数，可以完整核对身份
+      legacy  —— 只有一行 pid（老版本写的），没有创建时间，无法充分确认身份
+      invalid —— 有第二行但不是有效正数（0 / 负数 / 乱码 / NaN），同样不可信
+      missing —— 文件不存在（或读不出来），等于没有记录
+
+    区分 legacy/invalid 和 ok 是要紧的：前两种只能保守处理，不能凭 pid 加
+    脚本路径就去结束进程——pid 会被系统复用，光有 pid 说明不了什么。
+    """
+    try:
+        if not os.path.exists(PID_FILE):
+            return {"pid": None, "created": None, "state": PID_MISSING}
+        with open(PID_FILE, "r", encoding="ascii", errors="ignore") as f:
+            lines = [x.strip() for x in f.read().splitlines() if x.strip()]
+    except Exception:
+        return {"pid": None, "created": None, "state": PID_INVALID}
+    if not lines:
+        return {"pid": None, "created": None, "state": PID_INVALID}
+    try:
+        pid = int(lines[0])
+    except Exception:
+        return {"pid": None, "created": None, "state": PID_INVALID}
+    if pid <= 0:
+        return {"pid": None, "created": None, "state": PID_INVALID}
+    if len(lines) == 1:
+        return {"pid": pid, "created": None, "state": PID_LEGACY}
+    try:
+        created = float(lines[1])
+    except Exception:
+        return {"pid": pid, "created": None, "state": PID_INVALID}
+    if not _valid_created(created):
+        return {"pid": pid, "created": None, "state": PID_INVALID}
+    return {"pid": pid, "created": created, "state": PID_OK}
 
 
 def read_pid_file():
-    """返回 (pid, created_epoch|None)，读不出来返回 (None, None)。"""
-    try:
-        with open(PID_FILE, "r", encoding="ascii", errors="ignore") as f:
-            lines = [x.strip() for x in f.read().splitlines() if x.strip()]
-        if not lines:
-            return None, None
-        pid = int(lines[0])
-        created = int(lines[1]) if len(lines) > 1 else None
-        return (pid if pid > 0 else None), created
-    except Exception:
-        return None, None
+    """兼容旧调用：返回 (pid, created|None)，读不出来返回 (None, None)。
+
+    注意 created 为 None 只代表「记录里没有可信的创建时间」，不代表可以
+    「只凭 pid 就认人」；需要判断身份请用 read_pid_record() 看 state。
+    """
+    rec = read_pid_record()
+    return rec["pid"], rec["created"]
 
 
 def _process_cmdline(pid):
@@ -442,12 +496,15 @@ def classify_handle(h, pid, created=None):
     else:
         return NOT_OURS
 
-    if created:
-        got = _handle_created_epoch(h)
-        if got is None:
-            return UNKNOWN                  # 拿不到创建时间，无法核对
-        if abs(got - created) > 2.0:
-            return NOT_OURS                 # pid 被复用了
+    if not _valid_created(created):
+        # 旧格式（没有创建时间）/ 创建时间为 0 / 非法 / 读不到：都不够确认身份。
+        # pid 会被复用，只凭 pid + 映像名 + 命令行脚本路径不能认定是同一个进程。
+        return UNKNOWN
+    got = _handle_created_epoch(h)
+    if got is None:
+        return UNKNOWN                      # 拿不到创建时间，无法核对
+    if abs(got - created) > 2.0:
+        return NOT_OURS                     # pid 被复用了
     return OURS
 
 
@@ -2288,13 +2345,51 @@ def stop_daemon(timeout=5.0):
 
     只打开一次进程（查询 + 结束 + 同步三合一权限），核验通过后直接用这个
     句柄结束并等待，不在核验和结束之间重新打开——避免 pid 在那段时间被复用。
-    任何一步无法确认（打不开、读不到身份、结束失败、等不到退出）都保留 pid
-    文件并记错误，只有确认进程真的没了才删 pid 文件。
+    任何一步无法确认（记录不可信、打不开、读不到身份、结束失败、等不到退出）
+    都保留 pid 文件并记错误，只有确认进程真的没了才删 pid 文件。
+
+    旧格式（只有一行 pid）的处理：pid 会被系统复用，光凭 pid 加脚本路径不足以
+    认定「这就是后台统计」，所以不结束进程、保留记录，让用户按提示处理；只有
+    确认这个 pid 压根不存在了，才把残留记录清掉（此时身份已经无关）。
     """
-    pid, created = read_pid_file()
-    if not pid:
-        print("没有在跑：找不到有效的 pid 记录")
+    rec = read_pid_record()
+    state, pid, created = rec["state"], rec["pid"], rec["created"]
+    if state == PID_MISSING:
+        print("没有在跑：找不到 pid 记录")
         return 0
+    if state in (PID_LEGACY, PID_INVALID):
+        # 先进去看一眼进程还在不在：87 说明 pid 已经空了，残留记录可以直接清
+        h, err = _open_daemon(pid) if pid else (None, ERROR_INVALID_PARAMETER)
+        if h:
+            kernel32.CloseHandle(h)
+            if state == PID_LEGACY:
+                log_error("stop_daemon: pid=%d 的记录是旧格式（无创建时间），"
+                          "无法确认身份，未动进程" % pid)
+                print("pid %d 的记录是旧格式（只有 pid、没有创建时间）。pid 会被系统"
+                      "复用，只凭 pid 和脚本路径没法确认它是不是统计进程，所以没有动"
+                      "它，记录保留。\n处理办法：用任务管理器结束 pid %d 后重新启动一次"
+                      "后台统计（新版会把记录写成两行）；确认没有后台统计在跑时，也可以"
+                      "删除 daemon.pid。" % (pid, pid))
+            else:
+                log_error("stop_daemon: pid=%d 的记录创建时间非法，无法确认身份，未动进程"
+                          % pid)
+                print("pid %d 的记录里创建时间不合法（0 / 负数 / 乱码）。无法确认它是不是"
+                      "统计进程，没有动它，记录保留。\n处理办法：用任务管理器结束 pid %d 后"
+                      "重新启动一次后台统计（新版会写入有效创建时间）；确认没有后台统计在"
+                      "跑时，也可以删除 daemon.pid。" % (pid, pid))
+            return 1
+        if err == ERROR_INVALID_PARAMETER:
+            print("pid %d 对应的进程已经不存在，清掉残留的 pid 记录" % pid)
+            try:
+                os.remove(PID_FILE)
+            except OSError:
+                pass
+            return 0
+        log_error("stop_daemon: 旧/非法记录 pid=%s 打开失败 err=%d，未清理记录"
+                  % (pid, err))
+        print("pid %s 的记录不可信，且打不开这个进程（Win32 错误码 %d），无法确认它是否"
+              "存在；没有动任何进程，记录保留" % (pid, err))
+        return 1
     h, err = _open_daemon(pid)
     if not h:
         if err == ERROR_INVALID_PARAMETER:

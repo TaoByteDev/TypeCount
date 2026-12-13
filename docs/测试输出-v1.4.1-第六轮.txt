@@ -1,0 +1,326 @@
+===== concurrency_test exit=0 =====
+[1] naive-natural  : sent=200000  lost=0      (window too narrow this round)
+[2] naive-injected : sent=30000   lost=13499  -> BUG REPRODUCED
+[3] locked-slow    : sent=5000    captured=5000   lost=0      -> PASS
+[4] report-failure : report_shown=False (want False) cooldown=299s busy=False
+[5] report-retry   : report_shown=True (want True)
+[6] internal-except: started=True report_shown=False (want False) cooldown=300s (want ~300) busy=False
+[7] mark-then-crash: report_shown=False (want False) cooldown=300s (want ~300)
+[8] real-window-ok : report_shown=True (want True) busy=False (want False)
+[9] start-failure  : started=False (want False) busy=False (want False) cooldown=300s (want ~300)
+[10] retry-after-fail: again=True (want True) report_shown=True (want True) still-blocked=True
+[11] tk-callback-exc: started=True report_shown=False (want False) cooldown=300s (want ~300) busy=False
+RESULT: ALL EXPECTED
+===== ui_test exit=0 =====
+[1] ok-click     : text=True tagged=True closed=True 
+[2] copy-click   : tagged=True label='已复制' -> '复制文字版' clipboard=True 
+[3] hover-text   : base=#ffffff hover=#f1f4f9 back=#ffffff cursor='hand2' 
+[4] theme-light  : bg=#eef1f6 (want #eef1f6) items=67 
+[5] theme-dark   : bg=#0d0f14 (want #0d0f14) items=67 
+[6.0] rows-0    : height=628 placeholder=True polygons=22 
+[6.1] rows-1    : height=628 placeholder=False polygons=24 
+[6.4] rows-4    : height=718 placeholder=False polygons=30 
+[7] rows-grow    : 4 条更高、0 与 1 条等高 -> True (628/628/718)
+[8] no-inject-net: hits=none
+RESULT: ALL EXPECTED
+===== tray_test exit=0 =====
+1a status-text       : PASS ['初始化中', '正在监听', '已暂停', '监听异常', '正在退出']
+1b transitions       : PASS resume=True pause=True pause2=False
+2a paused-no-count   : PASS keys=0 dropped=500
+2b resume-counts     : PASS keys=300
+3a no-loss-no-dup    : PASS seen=24000 keys=1952 dropped=22048 sum=24000 want=24000
+4a tray-add          : PASS start=True added=True hwnd=True
+4b tray-paused-icon  : PASS modify=True
+4c tray-clean        : PASS added=False hwnd=None
+5 tray-fail-clean    : PASS start=False added=False hwnd=None
+6 hook-start-stop    : PASS start=True tid=96672 stopped=True handle=None alive=False
+7 hook-before-fail   : PASS start=False handle=None alive=False
+8 no-duplicate-hook  : PASS start=True installs=1 hook=True
+9a pause-keeps-data  : PASS keys=1234 want=1234
+9b restart-keep      : PASS keys=1234
+9c broken-file-safe  : PASS loading broken json did not raise
+10 flusher-no-loss   : PASS added=3000 want=3000 pending=0
+11 ui-status-text    : PASS toggle=暂停监听/恢复监听
+12 ui-status-distinct : PASS ● 正在监听 / ● 已暂停 / ● 初始化中 / ● 监听异常 / ● 正在退出
+13 ui-error-not-green : PASS #c62828 vs #1f9d55
+14 close-hides-not-exits : PASS state=withdrawn
+15 reopen-same-window : PASS state=normal
+RESULT: ALL EXPECTED
+===== state_test exit=0 =====
+== 状态准入 ==
+1 init-no-count        : PASS keys=0 dropped=0 rejected=600 seen=600
+2 listening-counts     : PASS keys=600 back=300 seen=600
+3 paused-no-count      : PASS keys=0 dropped=600 rejected=0 seen=600
+4 error-no-count       : PASS keys=0 dropped=0 rejected=600 seen=600
+5 quit-no-count        : PASS keys=0 dropped=0 rejected=600 seen=600
+6 concurrent-switch    : PASS seen=24000 keys=242 admitted=242 dropped=19758 rejected=4000
+7 pause-semantics      : PASS pause=True again=False resume=True keys=2 dropped=50
+8 error-recover        : PASS rejected=20 keys-after-recover=20
+
+共 8 条，失败 0 条
+RESULT: ALL EXPECTED
+===== resource_test exit=0 =====
+1 stop-idempotent        : PASS ex= hwnd=None added=False icon=None
+2 loop-no-leak           : PASS started=20 gdi 4->4 user 1->1
+3 icons-destroyed        : PASS start=True destroy_calls=2 distinct=2
+4 double-start           : PASS a=True b=True hwnd 81270502->81336038
+5 icon-load-fail         : PASS start=False hwnd=None added=False icon=None
+6 nim-add-fail           : PASS start=False hwnd=None added=False icons=None/None
+7 shared-icon-kept       : PASS start=False destroy_calls=[]
+8 window-destroyed       : PASS before=True after=False
+
+共 8 条，失败 0 条
+RESULT: ALL EXPECTED
+===== message_loop_test exit=0 =====
+1 quit-zero            : PASS gone=True state=listening log_err=False
+2 error-minus1         : PASS gone=True state=error code_logged=True
+3 error-cleans-tray    : PASS gone=True added=False hwnd=None icons=None
+4 real-quit            : PASS start=True stop=True state=listening
+
+共 4 条，失败 0 条
+RESULT: ALL EXPECTED
+===== icon_test exit=0 =====
+1 ico-sizes        : PASS ok=True sizes=[16, 24, 32, 48, 64, 128, 256]
+2 paused-sizes     : PASS ok=True sizes=[16, 24, 32, 48, 64, 128, 256]
+3 png-source       : PASS size=(1254, 1254)
+4 window-icon      : PASS mounted=True readable=True path=<REPO>\assets\typecount.ico
+5 tray-icon        : PASS started=True freed=True
+6 missing-grace    : PASS path=None mounted=False started=True fallback=True
+
+共 6 条，失败 0 条
+RESULT: ALL EXPECTED
+===== preview_test exit=0 =====
+%TEMP%\tc_preview_check.png  1922 bytes
+1 canvas-size        : PASS size=(432, 576) want=(432, 576)
+2 dark-row-normal    : PASS bad=[]
+3 light-row-paused   : PASS bad=[]
+4 rows-differ        : PASS diff=255
+
+共 4 条，失败 0 条
+RESULT: ALL EXPECTED
+===== safety_test exit=0 =====
+1 schema-only      : PASS fields=['active_seconds', 'apps', 'backspace', 'first_ts', 'hourly', 'keys', 'report_shown']
+2 no-network       : PASS imports=['atexit', 'ctypes', 'datetime', 'gc', 'json', 'math', 'os', 'queue', 'subprocess', 'sys', 'tempfile', 'threading', 'time', 'tkinter', 'traceback', 'winreg'] bad=[]
+3 no-key-capture   : PASS hits=[] vkCode_uses=2
+4 log-rotation     : PASS rolled=True new_size=45
+5 pid-identity     : PASS pid=102172 cmdline_ok=True no_cmdline=True other_dir=True impostor=True ghost=True
+6 acl-harden       : PASS harden=True has_me=True leftovers=[]
+7 startup-quote    : PASS lnk=True quoted='C:\a b\O''Brien\$x`y'
+8 apps-off         : PASS apps={}
+9 store-sanitize   : PASS days=['2026-12-13'] d1={}
+
+共 9 条，失败 0 条
+RESULT: ALL EXPECTED
+===== security_fix_test exit=0 =====
+== P1 关闭开关不清历史 ==
+开关生效                           : PASS 
+历史apps仍在                       : PASS {'Chrome': 120, '微信': 45}
+开关期间不新增apps                    : PASS {}
+落盘开关开着历史还在                     : PASS 
+== P1 --forget-apps 只清 apps ==
+dry-run 报告条数                   : PASS 2 4
+dry-run 不改内存                   : PASS 
+dry-run 不写盘                    : PASS 
+真清条数一致                         : PASS 2 4
+磁盘apps已清空                      : PASS 
+keys未动                         : PASS 
+backspace未动                    : PASS 
+hourly未动                       : PASS 
+active未动                       : PASS 
+== P2 坏数据清洗 ==
+只留真实日期                         : PASS ['2026-12-13']
+valid_date_key                 : PASS 
+NaN→0                          : PASS 
++inf→0                         : PASS 
+-inf→0                         : PASS 
+正常值保留                          : PASS 
+apps 只留合法键                     : PASS {'Chrome': 10, 'wechat': 6}
+apps 值正确                       : PASS 
+非字符串键被拒                        : PASS 
+== P2 命令行路径核对 ==
+本脚本路径识别                        : PASS 
+其他目录同名拒绝                       : PASS 
+相对文件名接受                        : PASS 
+参数里含词不算                        : PASS 
+-c 形式不算                        : PASS 
+真实脚本路径算                        : PASS 
+== P2 stop_daemon 身份与失败路径 ==
+pid 36316 现在被别的进程占用了（不是统计进程），没有动它，清掉过期的 pid 记录
+外来python不被杀                    : PASS rc=0 alive=True
+外来python pid文件清掉               : PASS 
+pid 55836 现在被别的进程占用了（不是统计进程），没有动它，清掉过期的 pid 记录
+含词的python不被杀                   : PASS rc=0 alive=True
+pid 125040 现在被别的进程占用了（不是统计进程），没有动它，清掉过期的 pid 记录
+别的目录同名脚本不被杀                    : PASS rc=0 alive=True
+headless 子进程起来了                : PASS 129448
+无法确认 pid 129448 是不是统计进程（读取失败）；没有动任何进程，pid 文件保留。可以用任务管理器看一下这个 pid，或稍后重试。
+身份无法判断→rc=1                    : PASS rc=1
+身份无法判断保留pid文件                  : PASS 
+身份无法判断进程仍在                     : PASS 
+身份无法判断写日志                      : PASS 
+pid 129448 现在被别的进程占用了（不是统计进程），没有动它，清掉过期的 pid 记录
+pid复用→rc=0                     : PASS rc=0
+pid复用清pid文件                    : PASS 
+pid复用进程仍在                      : PASS 
+结束进程失败（Win32 错误码 5）；pid 文件保留，可以重试一次，或用任务管理器手动结束 pid 129448
+TerminateProcess失败→rc=1        : PASS rc=1
+失败保留pid文件                      : PASS 
+失败进程仍在                         : PASS 
+失败写入error.log                  : PASS 
+没有权限访问 pid 129448（Win32 错误码 5）：进程可能属于其他用户或以管理员身份运行。无法确认身份，也没有动它，pid 文件保留。
+权限不足→rc=1                      : PASS rc=1
+权限不足保留pid文件                    : PASS 
+权限不足写日志                        : PASS 
+打不开 pid 129448（Win32 错误码 1234），无法确认身份；没有动它，pid 文件保留
+未知错误→rc=1                      : PASS rc=1
+未知错误保留pid文件                    : PASS 
+已经请求结束，但 pid 129448 在 0.3 秒内还没退出；无法确认已停止，pid 文件保留，稍后再试一次
+等待超时→rc=1                      : PASS rc=1
+超时保留pid文件                      : PASS 
+超时进程仍在                         : PASS 
+超时写日志                          : PASS 
+等待 pid 129448 退出时出错（返回码 5），无法确认已停止；pid 文件保留
+等待返回异常码→rc=1                   : PASS rc=1
+异常码保留pid文件                     : PASS 
+异常码写日志                         : PASS 
+第二个 headless 起来                : PASS 156776
+已停止统计：pid 156776
+正常停止 rc=0                      : PASS rc=0
+正常停止进程已退出                      : PASS rc=1
+正常停止删pid文件                     : PASS 
+找到不存在的 pid                     : PASS 65000
+pid 65000 对应的进程已经不存在，清掉残留的 pid 记录
+进程已退出→rc=0                     : PASS rc=0
+进程已退出清pid文件                    : PASS 
+== 单句柄核验 ==
+单句柄用例子进程起来                     : PASS 100660
+已停止统计：pid 100660
+核验+结束走同一句柄 rc=0                : PASS rc=0
+单句柄停止成功                        : PASS rc=1
+单句柄清pid文件                      : PASS 
+== 身份读取失败 ==
+异常用例子进程起来                      : PASS 45140
+没有权限访问 pid 45140（Win32 错误码 5）：进程可能属于其他用户或以管理员身份运行。无法确认身份，也没有动它，pid 文件保留。
+打开被拒→rc=1                      : PASS rc=1
+打开被拒保留pid                      : PASS 
+无法确认 pid 45140 是不是统计进程（读取失败）；没有动任何进程，pid 文件保留。可以用任务管理器看一下这个 pid，或稍后重试。
+映像路径读失败→rc=1                   : PASS rc=1
+映像路径读失败保留pid                   : PASS 
+无法确认 pid 45140 是不是统计进程（读取失败）；没有动任何进程，pid 文件保留。可以用任务管理器看一下这个 pid，或稍后重试。
+CIM失败→rc=1                     : PASS rc=1
+CIM失败保留pid                     : PASS 
+无法确认 pid 45140 是不是统计进程（读取失败）；没有动任何进程，pid 文件保留。可以用任务管理器看一下这个 pid，或稍后重试。
+创建时间读失败→rc=1                   : PASS rc=1
+创建时间读失败保留pid                   : PASS 
+四条失败都没杀进程                      : PASS 
+四条失败都写了日志                      : PASS 
+已停止统计：pid 45140
+恢复后正常停止 rc=0                   : PASS rc=0
+恢复后进程退出                        : PASS rc=1
+== pid 记录格式 ==
+created 校验：正数通过                : PASS 
+created 校验：0 拒绝                : PASS 
+created 校验：0.0 拒绝              : PASS 
+created 校验：负数拒绝                : PASS 
+created 校验：None 拒绝             : PASS 
+created 校验：字符串拒绝               : PASS 
+created 校验：NaN 拒绝              : PASS 
+created 校验：inf 拒绝              : PASS 
+created 校验：bool 拒绝             : PASS 
+旧格式用例子进程起来                     : PASS 69196
+新格式写两行                         : PASS ['69196', '1797162292']
+新格式创建时间正数                      : PASS 
+旧格式→state=legacy               : PASS legacy
+旧格式→created=None               : PASS None
+pid 69196 的记录是旧格式（只有 pid、没有创建时间）。pid 会被系统复用，只凭 pid 和脚本路径没法确认它是不是统计进程，所以没有动它，记录保留。
+处理办法：用任务管理器结束 pid 69196 后重新启动一次后台统计（新版会把记录写成两行）；确认没有后台统计在跑时，也可以删除 daemon.pid。
+旧格式拒绝停止 rc=1                   : PASS rc=1
+旧格式保留pid文件                     : PASS 
+旧格式进程仍在                        : PASS 
+旧格式写日志                         : PASS 
+created=0→state=invalid        : PASS invalid
+pid 69196 的记录里创建时间不合法（0 / 负数 / 乱码）。无法确认它是不是统计进程，没有动它，记录保留。
+处理办法：用任务管理器结束 pid 69196 后重新启动一次后台统计（新版会写入有效创建时间）；确认没有后台统计在跑时，也可以删除 daemon.pid。
+created=0 拒绝停止 rc=1            : PASS rc=1
+created=0 保留pid文件              : PASS 
+created=0 进程仍在                 : PASS 
+created=0 写日志                  : PASS 
+created乱码→state=invalid        : PASS invalid
+pid 69196 的记录里创建时间不合法（0 / 负数 / 乱码）。无法确认它是不是统计进程，没有动它，记录保留。
+处理办法：用任务管理器结束 pid 69196 后重新启动一次后台统计（新版会写入有效创建时间）；确认没有后台统计在跑时，也可以删除 daemon.pid。
+created乱码 拒绝停止 rc=1            : PASS rc=1
+created乱码 进程仍在                 : PASS 
+created负数→state=invalid        : PASS invalid
+pid乱码→state=invalid            : PASS invalid
+正常新格式→state=ok                 : PASS ok
+已停止统计：pid 69196
+正常新格式停止 rc=0                   : PASS rc=0
+正常新格式进程退出                      : PASS rc=1
+正常新格式清pid文件                    : PASS 
+pid 61000 对应的进程已经不存在，清掉残留的 pid 记录
+旧格式+进程已空→rc=0                  : PASS rc=0
+旧格式+进程已空→清记录                   : PASS 
+无文件→state=missing              : PASS missing
+没有在跑：找不到 pid 记录
+无文件→rc=0                       : PASS rc=0
+== ACL 已存在文件 ==
+harden 返回成功                    : PASS 
+acl_case 无继承ACE                : PASS left=0
+acl_case 用户有F                  : PASS OI)(CI)(F
+acl_case SYSTEM有F              : PASS OI)(CI)(F
+acl_case 管理员有F                 : PASS OI)(CI)(F
+acl_case 整体判定通过                : PASS 
+stats.json 无继承ACE              : PASS left=0
+stats.json 用户有F                : PASS F
+stats.json SYSTEM有F            : PASS F
+stats.json 管理员有F               : PASS F
+stats.json 整体判定通过              : PASS 
+error.log 无继承ACE               : PASS left=0
+error.log 用户有F                 : PASS F
+error.log SYSTEM有F             : PASS F
+error.log 管理员有F                : PASS F
+error.log 整体判定通过               : PASS 
+daemon.pid 无继承ACE              : PASS left=0
+daemon.pid 用户有F                : PASS F
+daemon.pid SYSTEM有F            : PASS F
+daemon.pid 管理员有F               : PASS F
+daemon.pid 整体判定通过              : PASS 
+反向：缺用户→失败                      : PASS 
+反向：缺SYSTEM→失败                  : PASS 
+反向：缺管理员→失败                     : PASS 
+反向：用户仅R→失败                     : PASS 
+反向：SYSTEM仅R→失败                 : PASS 
+反向：管理员仅R→失败                    : PASS 
+反向：不把用户的F算给管理员                 : PASS F / R
+反向：只剩用户F→失败                    : PASS F/None/None
+正向：真实输出通过                      : PASS 
+相似名：Administrators2 不算管理员      : PASS None
+相似名：SYSTEMX 不算 SYSTEM          : PASS None
+相似名：用户名后缀 不算当前用户               : PASS None
+相似名：整体判定失败                     : PASS 
+SID：S-1-5-32-544 认管理员          : PASS F
+SID：S-1-5-18 认 SYSTEM          : PASS F
+SID：当前用户 SID 认用户               : PASS F
+SID：整体判定通过                     : PASS 
+相似名混入不影响正确判定                   : PASS 
+
+TOTAL 155, FAIL 0
+RESULT: ALL EXPECTED
+
+
+===== soak_test 1min exit=0 =====
+== 开始长跑：1.0 分钟，5.0 键/秒，数据目录 %TEMP%\tc_soak
+ elapsed  privateMB       wsMB     cpu%      saved     jsonKB
+    30.0      12.39      21.57     0.16        126        0.3
+    60.0      12.39      21.58     0.13        277        0.3
+
+== 结果 ==
+发出按键 : 300
+落盘累计 : 300
+存储总数 : 300
+跑时长   : 1.0 分钟
+私有内存 : 首段 12.39 MB / 末段 12.39 MB / 漂移 +0.00 MB
+计数校验 : 通过（零丢失）
+内存校验 : 通过（无持续上涨）
+RESULT: ALL EXPECTED
+

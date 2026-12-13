@@ -448,6 +448,118 @@ if pid1:
     check("恢复后正常停止 rc=0", rc == 0, "rc=%d" % rc)
     check("恢复后进程退出", gone1, "rc=%s" % child1.poll())
 
+# ------------------------------------------------ 旧格式 / 非法 pid 记录
+print("== pid 记录格式 ==")
+check("created 校验：正数通过", tc._valid_created(1700000000.0))
+check("created 校验：0 拒绝", not tc._valid_created(0))
+check("created 校验：0.0 拒绝", not tc._valid_created(0.0))
+check("created 校验：负数拒绝", not tc._valid_created(-5))
+check("created 校验：None 拒绝", not tc._valid_created(None))
+check("created 校验：字符串拒绝", not tc._valid_created("1700000000"))
+check("created 校验：NaN 拒绝", not tc._valid_created(float("nan")))
+check("created 校验：inf 拒绝", not tc._valid_created(float("inf")))
+check("created 校验：bool 拒绝", not tc._valid_created(True))
+
+childF = spawn(["typecount.py", "--headless"])
+pidF = None
+for _ in range(50):
+    time.sleep(0.2)
+    r = tc.read_pid_record()
+    if r["state"] == tc.PID_OK and tc._process_created_epoch(r["pid"]) is not None:
+        pidF = r["pid"]
+        break
+check("旧格式用例子进程起来", pidF is not None, str(pidF))
+
+if pidF:
+    good_created = tc._process_created_epoch(pidF)
+    with open(tc.PID_FILE, "r", encoding="ascii") as f:
+        body = [x for x in f.read().splitlines() if x.strip()]
+    check("新格式写两行", len(body) == 2, str(body))
+    check("新格式创建时间正数", float(body[1]) > 0)
+
+    def write_pid(body_text):
+        with open(tc.PID_FILE, "w", encoding="ascii") as f:
+            f.write(body_text)
+
+    # 旧格式：只有一行 pid
+    write_pid("%d" % pidF)
+    r = tc.read_pid_record()
+    check("旧格式→state=legacy", r["state"] == tc.PID_LEGACY, r["state"])
+    check("旧格式→created=None", r["created"] is None, str(r["created"]))
+    rc = tc.stop_daemon()
+    check("旧格式拒绝停止 rc=1", rc == 1, "rc=%d" % rc)
+    check("旧格式保留pid文件", os.path.exists(tc.PID_FILE))
+    check("旧格式进程仍在", tc._process_created_epoch(pidF) is not None)
+    check("旧格式写日志", "旧格式" in read_log())
+
+    # 创建时间为 0
+    write_pid("%d\n0" % pidF)
+    r = tc.read_pid_record()
+    check("created=0→state=invalid", r["state"] == tc.PID_INVALID, r["state"])
+    rc = tc.stop_daemon()
+    check("created=0 拒绝停止 rc=1", rc == 1, "rc=%d" % rc)
+    check("created=0 保留pid文件", os.path.exists(tc.PID_FILE))
+    check("created=0 进程仍在", tc._process_created_epoch(pidF) is not None)
+    check("created=0 写日志", "创建时间非法" in read_log())
+
+    # 创建时间非法
+    write_pid("%d\nabc" % pidF)
+    r = tc.read_pid_record()
+    check("created乱码→state=invalid", r["state"] == tc.PID_INVALID, r["state"])
+    rc = tc.stop_daemon()
+    check("created乱码 拒绝停止 rc=1", rc == 1, "rc=%d" % rc)
+    check("created乱码 进程仍在", tc._process_created_epoch(pidF) is not None)
+
+    # 创建时间负数
+    write_pid("%d\n-7" % pidF)
+    r = tc.read_pid_record()
+    check("created负数→state=invalid", r["state"] == tc.PID_INVALID, r["state"])
+
+    # pid 本身不合法
+    write_pid("abc\n123")
+    r = tc.read_pid_record()
+    check("pid乱码→state=invalid", r["state"] == tc.PID_INVALID, r["state"])
+
+    # 正常新格式：真的停掉
+    write_pid("%d\n%d" % (pidF, int(good_created)))
+    r = tc.read_pid_record()
+    check("正常新格式→state=ok", r["state"] == tc.PID_OK, r["state"])
+    rc = tc.stop_daemon()
+    goneF = False
+    for _ in range(50):
+        if childF.poll() is not None:
+            goneF = True
+            break
+        time.sleep(0.1)
+    check("正常新格式停止 rc=0", rc == 0, "rc=%d" % rc)
+    check("正常新格式进程退出", goneF, "rc=%s" % childF.poll())
+    check("正常新格式清pid文件", not os.path.exists(tc.PID_FILE))
+
+    # 旧格式 + 进程已经不存在：残留记录可以清
+    free_pid2 = None
+    for cand in range(61000, 60000, -1):
+        h, err = tc._open_daemon(cand)
+        if h:
+            tc.kernel32.CloseHandle(h)
+        elif err == tc.ERROR_INVALID_PARAMETER:
+            free_pid2 = cand
+            break
+    if free_pid2:
+        write_pid("%d" % free_pid2)
+        rc = tc.stop_daemon()
+        check("旧格式+进程已空→rc=0", rc == 0, "rc=%d" % rc)
+        check("旧格式+进程已空→清记录", not os.path.exists(tc.PID_FILE))
+    else:
+        check("旧格式+进程已空 用例跳过", True)
+
+    # 完全读不到记录
+    if os.path.exists(tc.PID_FILE):
+        os.remove(tc.PID_FILE)
+    r = tc.read_pid_record()
+    check("无文件→state=missing", r["state"] == tc.PID_MISSING, r["state"])
+    rc = tc.stop_daemon()
+    check("无文件→rc=0", rc == 0, "rc=%d" % rc)
+
 # ------------------------------------------------ ACL：逐条核对每个账户
 print("== ACL 已存在文件 ==")
 if os.name == "nt":
@@ -465,6 +577,13 @@ if os.name == "nt":
                           "System32", "icacls.exe")
     sid = (tc._current_user_sid() or "").lstrip("*").lower()
     user = os.environ.get("USERNAME", "").lower()
+    host = os.environ.get("COMPUTERNAME", "").lower()
+
+    # 只有「完整账户名」或「完整 SID」算命中，子串一律不认：
+    # 否则 Administrators2 / SYSTEMX / 用户名后缀 这类相似账户会被误认。
+    USER_FULL = {"%s\\%s" % (host, user), user}
+    SYSTEM_EXACT = {"s-1-5-18", "nt authority\\system", "system"}
+    ADMIN_EXACT = {"s-1-5-32-544", "builtin\\administrators", "administrators"}
 
     def acl_lines(path):
         r = subprocess.run([icacls, path], capture_output=True)
@@ -488,13 +607,16 @@ if os.name == "nt":
         return set(re.findall(r"([A-Z]+)\)", "(" + (r or "") + ")"))
 
     def account_of(kind, prin):
-        low = prin.lower()
+        """账户精确匹配：完整账户名或完整 SID，不做子串包含。"""
+        norm = (prin or "").strip().lower()
+        if not norm:
+            return False
         if kind == "user":
-            return bool((user and user in low) or (sid and sid in low))
+            return norm in USER_FULL or (bool(sid) and norm == sid)
         if kind == "system":
-            return "system" in low
+            return norm in SYSTEM_EXACT
         if kind == "admin":
-            return "administrators" in low
+            return norm in ADMIN_EXACT
         return False
 
     def rights_of(pairs, kind):
@@ -539,10 +661,12 @@ if os.name == "nt":
             s = ln.strip()
             if s.startswith(sample):
                 s = s[len(sample):].strip()
-            low = s.lower()
-            kind = ("user" if (user and user in low) or (sid and sid in low)
-                    else "system" if "system" in low
-                    else "admin" if "administrators" in low else None)
+            kind = None
+            if ":(" in s:
+                prin = s.rsplit(":(", 1)[0].strip()
+                kind = ("user" if account_of("user", prin)
+                        else "system" if account_of("system", prin)
+                        else "admin" if account_of("admin", prin) else None)
             if kind == drop_kind:
                 continue
             if kind == weaken_kind:
@@ -566,14 +690,53 @@ if os.name == "nt":
           "F" in perms(v["user"]) and "R" in perms(v["admin"]) and not all_f(v),
           "%s / %s" % (v["user"], v["admin"]))
     # 只有用户有 F，另外两方都缺：必须失败
-    two_missing = "\n".join([ln for ln in lines
-                             if not (("system" in ln.lower()) or ("administrators" in ln.lower()))])
+    def principled(ln):
+        s = ln.strip()
+        if s.startswith(sample):
+            s = s[len(sample):].strip()
+        if ":(" not in s:
+            return None
+        return s.rsplit(":(", 1)[0].strip()
+
+    two_missing = "\n".join([
+        ln for ln in lines
+        if not (account_of("system", principled(ln) or "")
+                or account_of("admin", principled(ln) or ""))])
     v = acl_verdict(two_missing, sample)
     check("反向：只剩用户F→失败",
           "F" in perms(v["user"]) and not all_f(v),
           "%s/%s/%s" % (v["user"], v["system"], v["admin"]))
     # 正确配置必须通过（同一份真实输出）
     check("正向：真实输出通过", all_f(acl_verdict(real[sample], sample)))
+
+    # ---- 相似账户名不得误匹配（精确匹配的核心价值）
+    fake = "\n".join([
+        "%s BUILTIN\\Administrators2:(F)" % sample,
+        "        NT AUTHORITY\\SYSTEMX:(F)",
+        "        %s\\%sX:(F)" % (host, user),
+        "        S-1-5-32-5440:(F)",
+    ])
+    v = acl_verdict(fake, sample)
+    check("相似名：Administrators2 不算管理员", v["admin"] is None, str(v["admin"]))
+    check("相似名：SYSTEMX 不算 SYSTEM", v["system"] is None, str(v["system"]))
+    check("相似名：用户名后缀 不算当前用户", v["user"] is None, str(v["user"]))
+    check("相似名：整体判定失败", not all_f(v))
+
+    # ---- SID 形式必须认（账户名解析不出来时的写法）
+    sid_text = "\n".join([
+        "%s S-1-5-32-544:(F)" % sample,
+        "        S-1-5-18:(F)",
+        "        %s:(F)" % sid.upper(),
+    ])
+    v = acl_verdict(sid_text, sample)
+    check("SID：S-1-5-32-544 认管理员", "F" in perms(v["admin"]), str(v["admin"]))
+    check("SID：S-1-5-18 认 SYSTEM", "F" in perms(v["system"]), str(v["system"]))
+    check("SID：当前用户 SID 认用户", "F" in perms(v["user"]), str(v["user"]))
+    check("SID：整体判定通过", all_f(v))
+
+    # ---- 反向：相似名混在真实三方中间，不能因为「存在相似名」就判通过
+    mixed = real[sample] + "\n        BUILTIN\\Administrators2:(F)"
+    check("相似名混入不影响正确判定", all_f(acl_verdict(mixed, sample)))
 else:
     check("ACL 用例仅 Windows", True)
 

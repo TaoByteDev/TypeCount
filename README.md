@@ -62,6 +62,8 @@ python  typecount.py --forget-apps --yes :: 真删应用名，其他统计不动
 python  typecount.py --version    :: 看版本
 ```
 
+`--stop` 只认「两行格式」的 `daemon.pid`（第一行 pid，第二行创建时间）。如果记录是旧版写下的一行 pid，或者创建时间是 0 / 乱码，程序**不会**结束任何进程——pid 会被系统复用，光凭 pid 加减过路径说明不了它是谁。这时会提示你用任务管理器关掉那个 pid，再启动一次后台统计，记录就会升级成两行（也可以删掉 `daemon.pid` 再重开）。
+
 环境变量：`TYPECOUNT_DIR` 改数据目录，`TYPECOUNT_REPORT_HOUR` 改汇报时间（默认 22），`TYPECOUNT_THEME` 定卡片明暗（`light` / `dark` / `auto`，默认跟随系统）。
 
 ## 数据与隐私
