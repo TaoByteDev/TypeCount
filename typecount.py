@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-打字统计 TypeCount  v1.3.2
+打字统计 TypeCount  v1.3.3
 ----------------
 后台静默监听全局按键（中文、英文、数字、符号、表情面板全都算），
 每 5 秒把增量落盘，每晚 22:00 弹出「今天打了多少」。
@@ -24,7 +24,7 @@ import threading
 import time
 import traceback
 
-VERSION = "1.3.2"
+VERSION = "1.3.3"
 
 REPORT_HOUR = int(os.environ.get("TYPECOUNT_REPORT_HOUR", "22"))
 FLUSH_SEC = 5.0
@@ -51,6 +51,7 @@ user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, ctypes.c_void_p, wt
 user32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
 user32.GetForegroundWindow.restype = wt.HWND
 user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+user32.GetMessageW.restype = ctypes.c_int      # 必须是有符号：-1 表示出错
 user32.GetMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT]
 
 # 64 位下必须显式声明句柄返回值，否则默认 int 会把指针截断
@@ -1213,7 +1214,22 @@ def start_hook(before_loop=None):
             ok[0] = True
             ready.set()
             msg = wt.MSG()
-            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            while True:
+                # GetMessageW 有三种返回值，必须分开处理：
+                #   > 0  拿到一条消息，正常派发
+                #   = 0  WM_QUIT，主动要求退出，属正常收摊
+                #   = -1 出错，之后的消息循环不可信，必须进 ST_ERROR
+                ctypes.set_last_error(0)
+                r = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                if r == 0:
+                    break                      # 正常退出
+                if r == -1:
+                    err = ctypes.get_last_error()
+                    HOOK_ERR[0] = err
+                    ok[0] = False              # 让 start() 的失败分支也知道
+                    LISTENER.error("消息循环异常退出，Win32 错误码 %d" % err)
+                    log_error("message loop failed, GetMessageW=-1 err=%d" % err)
+                    break                      # 异常退出，同样要走 finally 清理
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
         finally:
@@ -1255,7 +1271,10 @@ def run_daemon():
     if not start_hook():
         LISTENER.error("钩子安装失败，Win32 错误码 %d" % HOOK_ERR[0])
         return 1
-    LISTENER.set(ST_LISTEN)
+    # 只把 init 推进到 listening：消息循环若是立刻 -1 退出，LISTENER 已经是
+    # ST_ERROR，这里不能把它盖回「正在监听」
+    if LISTENER.get() == ST_INIT:
+        LISTENER.set(ST_LISTEN)
     _write_pid()
     import atexit
     atexit.register(_remove_pid)
@@ -1366,7 +1385,9 @@ class App(object):
             self.safe_abort()
             return 2
 
-        LISTENER.set(ST_LISTEN)
+        # 同上：消息循环若已异常退出，状态是 ST_ERROR，不能再改成「正在监听」
+        if LISTENER.get() == ST_INIT:
+            LISTENER.set(ST_LISTEN)
         _write_pid()
         self.start_flusher()
 

@@ -2,7 +2,9 @@
 
 Windows 下的小工具：后台静默记录今天按了多少键（中英文、数字、标点、表情面板全算），每晚 **22:00** 弹一张卡片告诉你今天打了多少。只计数，不记录你打了什么。
 
-当前版本 **v1.3.2**：加了系统托盘和主界面，可以随时暂停/恢复监听，界面上写清当前是「正在监听 / 已暂停 / 初始化中 / 监听异常 / 正在退出」。平时不进 Tk，托盘常驻约 14 MB，打开界面才涨到 20 MB 左右。
+当前版本 **v1.3.3**：加了系统托盘和主界面，可以随时暂停/恢复监听，界面上写清当前是「正在监听 / 已暂停 / 初始化中 / 监听异常 / 正在退出」。平时不进 Tk，托盘常驻约 14 MB，打开界面才涨到 20 MB 左右。
+
+v1.3.3 修的是消息循环的退出语义：`GetMessageW` 返回 0 当正常退出、返回 -1 当异常，异常时状态推到「监听异常」并记下 Win32 错误码，两种情况都会把键盘钩子和托盘窗口清干净，正常退出不会被误判成监听出错。
 
 v1.3.2 修了两个审查问题：监听准入改成白名单（只有「正在监听」才计数，init / error / quitting 期间的按键单独记为 `rejected`，不再混进统计），托盘图标的句柄和窗口在所有失败路径上都能正确回收。
 
@@ -56,7 +58,7 @@ assets/typecount_paused.ico  托盘图标：暂停态
 关闭后台统计.bat          按 pid 精确停止，不误杀其他 Python 程序
 tools/make_icons.py       离线生成上面两个 ico（开发时跑一次，运行时不依赖 Pillow）
 tools/mem_watch.py        只读采样某个正在运行的进程内存，量真实驻留
-docs/开发历程.md          需求、架构、踩坑记录、v1.1 ~ v1.3.1 修改与测试
+docs/开发历程.md          需求、架构、踩坑记录、v1.1 ~ v1.3.3 修改与测试
 docs/送审须知.md          给审查方的导读
 docs/效果预览.png         22:00 弹窗实拍
 tests/concurrency_test.py 11 个用例：并发丢数 + 报告五条失败/恢复路径
@@ -64,6 +66,7 @@ tests/ui_test.py          10 条界面断言：按钮点击区、复制与回弹
 tests/soak_test.py        长跑：合成按键走真实 on_key/flush_once 路径，判零丢失 + 内存无漂移
 tests/state_test.py       8 条：五个监听状态的准入、白名单恒等式、多线程状态切换不重不漏
 tests/resource_test.py    8 条：托盘图标/窗口句柄的释放、幂等 stop、三条初始化失败路径
+tests/message_loop_test.py 4 条：GetMessageW 返回 0 / -1 的退出语义、异常进 ST_ERROR、异常时清托盘
 tests/tray_test.py        15 条断言：状态机、暂停不计数、并发暂停账目闭合、真托盘、托盘失败、
                           钩子启停、界面文字状态、关窗只隐藏、反复开关不重复装钩、数据完整性
 ```
@@ -101,10 +104,11 @@ python tests/ui_test.py
 python tests/tray_test.py
 python tests/state_test.py
 python tests/resource_test.py
+python tests/message_loop_test.py
 python tests/soak_test.py --minutes 2 --kps 5
 ```
 
-六条都预期输出 `RESULT: ALL EXPECTED`、退出码 0。长跑要真泡时间就把 `--minutes` 调大，`--csv` 存采样表：
+七条都预期输出 `RESULT: ALL EXPECTED`、退出码 0。长跑要真泡时间就把 `--minutes` 调大，`--csv` 存采样表：
 
 ```bat
 python tests/soak_test.py --minutes 480 --kps 5 --sample 300 --csv docs/soak-8h.csv
