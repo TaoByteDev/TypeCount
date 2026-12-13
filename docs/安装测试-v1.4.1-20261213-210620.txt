@@ -1,0 +1,75 @@
+== TypeCount 安装包验证 ==
+时间: 2026-12-13 21:06:20
+安装包: C:\Users\38251\Doubao\chats\2026-12-12\new-chat-4\dist-installer\TypeCount_Setup.exe
+[PASS] T1 非提升会话 :: medium integrity=True
+SHA-256 = ACA59CA83523BFEB89CEA2FB6C703B422E3D13E8ED6719429BD716A39067E923
+[PASS] T2a 清单 asInvoker :: asInvoker=True requireAdministrator=False
+[PASS] T3 全新安装（空格+中文路径） :: rc=0 files=True internal=True
+[PASS] T3b 开始菜单快捷方式 :: C:\Users\38251\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\TypeCount\TypeCount.lnk
+[PASS] T3c 桌面快捷方式（勾选任务） :: C:\Users\38251\Desktop\TypeCount.lnk
+--- icacls 安装目录 ---
+C:\Users\38251\Doubao\chats\2026-12-12\new-chat-4\build_test\��װ ����Ŀ¼\TypeCount ���� gay11\CodexSandboxUsers:(I)(OI)(CI)(RX)
+                                                                                  NT AUTHORITY\SYSTEM:(I)(OI)(CI)(F)
+                                                                                  BUILTIN\Administrators:(I)(OI)(CI)(F)
+                                                                                  GAY11\38251:(I)(OI)(CI)(F)
+
+Successfully processed 1 files; Failed processing 0 files
+
+[PASS] T4a 安装目录无 Everyone 写权限 :: everyoneWrite=False
+[PASS] T4b 安装目录无 Users 写权限 :: usersWrite=False
+--- icacls 卸载程序 ---
+C:\Users\38251\Doubao\chats\2026-12-12\new-chat-4\build_test\��װ ����Ŀ¼\TypeCount ����\unins000.exe gay11\CodexSandboxUsers:(I)(RX)
+                                                                                               NT AUTHORITY\SYSTEM:(I)(F)
+                                                                                               BUILTIN\Administrators:(I)(F)
+                                                                                               GAY11\38251:(I)(F)
+
+Successfully processed 1 files; Failed processing 0 files
+
+[PASS] T4c 卸载程序除本人外无可写 :: otherWrite=False
+[PASS] T5 首次启动 :: alive=True pidfile=True
+[PASS] T5b 安装目录不写统计数据 :: stray=0
+[PASS] T6 正常退出（--stop） :: rc=0 stillAlive=False
+[PASS] T6b 用户已有数据未被覆盖 :: hashSame=True
+[PASS] T7 重复安装同目录 :: rc=0 files=True
+[PASS] T8 开机自启快捷方式 :: rc=0 lnk=True target=C:\Windows\System32\wscript.exe
+[PASS] T9 卸载删除程序目录 :: appGone=True
+[PASS] T9b 卸载后快捷方式清除 :: startMenuGone=True
+[PASS] T9c 启动项清除 :: startupGone=True
+[PASS] T9d 静默卸载默认保留数据 :: realDataKept=True
+[PASS] T10 卸载时选择删除数据 :: installRc=0 dataGone=True
+[PASS] T10b 真实用户数据已原样还原 :: hashSame=True
+[PASS] T11a 只有 TypeCount.exe 一个可执行 :: exes=TypeCount.exe
+--- DLL 清单 ---
+  _internal\libffi-8.dll  39696
+  _internal\python313.dll  6132448
+  _internal\tcl86t.dll  1839896
+  _internal\tk86t.dll  1589528
+  _internal\VCRUNTIME140.dll  120400
+  _internal\zlib1.dll  146208
+[PASS] T11b 无多余网络/调试 DLL :: suspect=
+
+== 汇总 ==
+PASS  T1 非提升会话  medium integrity=True
+PASS  T2a 清单 asInvoker  asInvoker=True requireAdministrator=False
+PASS  T3 全新安装（空格+中文路径）  rc=0 files=True internal=True
+PASS  T3b 开始菜单快捷方式  C:\Users\38251\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\TypeCount\TypeCount.lnk
+PASS  T3c 桌面快捷方式（勾选任务）  C:\Users\38251\Desktop\TypeCount.lnk
+PASS  T4a 安装目录无 Everyone 写权限  everyoneWrite=False
+PASS  T4b 安装目录无 Users 写权限  usersWrite=False
+PASS  T4c 卸载程序除本人外无可写  otherWrite=False
+PASS  T5 首次启动  alive=True pidfile=True
+PASS  T5b 安装目录不写统计数据  stray=0
+PASS  T6 正常退出（--stop）  rc=0 stillAlive=False
+PASS  T6b 用户已有数据未被覆盖  hashSame=True
+PASS  T7 重复安装同目录  rc=0 files=True
+PASS  T8 开机自启快捷方式  rc=0 lnk=True target=C:\Windows\System32\wscript.exe
+PASS  T9 卸载删除程序目录  appGone=True
+PASS  T9b 卸载后快捷方式清除  startMenuGone=True
+PASS  T9c 启动项清除  startupGone=True
+PASS  T9d 静默卸载默认保留数据  realDataKept=True
+PASS  T10 卸载时选择删除数据  installRc=0 dataGone=True
+PASS  T10b 真实用户数据已原样还原  hashSame=True
+PASS  T11a 只有 TypeCount.exe 一个可执行  exes=TypeCount.exe
+PASS  T11b 无多余网络/调试 DLL  suspect=
+通过 22 项，失败 0 项
+报告: C:\Users\38251\Doubao\chats\2026-12-12\new-chat-4\docs\安装测试-v1.4.1-20261213-210620.txt

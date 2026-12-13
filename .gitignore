@@ -3,3 +3,9 @@ __pycache__/
 stats.json
 daemon.pid
 error.log
+
+# 打包产物与测试构建目录
+build/
+build_test/
+dist/
+dist-installer/

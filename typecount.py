@@ -1545,7 +1545,12 @@ class WNDCLASSW(ctypes.Structure):
 
 
 def assets_dir():
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+    # 打包后（PyInstaller）资源在解包目录；源码运行仍是脚本同级
+    if getattr(sys, "frozen", False):
+        base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(sys.executable)))
+    else:
+        base = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, "assets")
 
 
 def window_icon_path():
@@ -2299,7 +2304,9 @@ def install_startup(here=None, startup_dir=None):
     注入命令片段。现在改成把脚本写进临时 .ps1，所有路径用单引号字面量 +
     原样转义，再用 `-File` 调用，路径根本不进命令行。
     """
-    here = here or os.path.dirname(os.path.abspath(__file__))
+    here = here or (os.path.dirname(os.path.abspath(sys.executable))
+                    if getattr(sys, "frozen", False)
+                    else os.path.dirname(os.path.abspath(__file__)))
     startup = startup_dir or os.path.join(
         os.environ.get("APPDATA", os.path.expanduser("~")),
         r"Microsoft\Windows\Start Menu\Programs\Startup")
@@ -2308,7 +2315,10 @@ def install_startup(here=None, startup_dir=None):
     wscript = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
                            "System32", "wscript.exe")
     vbs = os.path.join(here, "启动后台统计.vbs")
-    if os.path.exists(vbs) and os.path.exists(wscript):
+    if getattr(sys, "frozen", False):
+        # 打包版直接指向 exe，不依赖同目录的 VBS 与 pythonw
+        target, args = sys.executable, ""
+    elif os.path.exists(vbs) and os.path.exists(wscript):
         target, args = wscript, '"%s"' % vbs
     else:  # 没有 VBS 时退回直连，仍然尽量不写死版本号
         pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
