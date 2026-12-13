@@ -312,6 +312,13 @@ def _valid_created(v):
 PID_RE = re.compile(r"^[0-9]+$")
 CREATED_RE = re.compile(r"^[0-9]+(\.[0-9]+)?$")
 
+# pid 文件正常就十来字节；给 64 字节已经非常宽松。
+# 读取时多读 1 字节，用来判断「是不是超了」，不会把大文件整个读进内存。
+PID_FILE_MAX_BYTES = 64
+# Windows 的 pid 是 DWORD；最多 10 位十进制数字
+PID_MAX = 4294967295
+PID_MAX_DIGITS = 10
+
 
 def read_pid_record():
     """读 pid 文件，返回 {"pid", "created", "state"}。
@@ -332,10 +339,15 @@ def read_pid_record():
     try:
         if not os.path.exists(PID_FILE):
             return {"pid": None, "created": None, "state": PID_MISSING}
+        # 有上限地读：最多 64 + 1 字节。多出来的那 1 字节只用来判断超限，
+        # 不把整个文件读进内存（防止有人拿一个几百 MB 的文件来喂这条路径）。
         with open(PID_FILE, "rb") as f:
-            raw_bytes = f.read()
+            raw_bytes = f.read(PID_FILE_MAX_BYTES + 1)
     except Exception:
         return {"pid": None, "created": None, "state": PID_INVALID}
+
+    if len(raw_bytes) > PID_FILE_MAX_BYTES:
+        return {"pid": None, "created": None, "state": PID_INVALID}   # 文件过大
 
     # 严格 ASCII：一个非 ASCII 字节都不放过，不能用 errors="ignore" 悄悄丢——
     # 丢掉坏字节很可能正好把「12xx34」读成合法的 pid。
@@ -354,11 +366,12 @@ def read_pid_record():
         return {"pid": None, "created": None, "state": PID_INVALID}
     lines = text.split("\n")
 
-    # 注意：这里不 strip。首尾空格、制表符都靠正则整串匹配挡掉
-    if not PID_RE.match(lines[0]):
+    # 注意：这里不 strip。首尾空格、制表符都靠正则整串匹配挡掉。
+    # 先看长度再 int()：几千位的数字不该走到 Python 的整数转换里
+    if len(lines[0]) > PID_MAX_DIGITS or not PID_RE.match(lines[0]):
         return {"pid": None, "created": None, "state": PID_INVALID}
     pid = int(lines[0])
-    if pid <= 0:
+    if pid <= 0 or pid > PID_MAX:                 # DWORD 范围外
         return {"pid": None, "created": None, "state": PID_INVALID}
     if len(lines) == 1:
         return {"pid": pid, "created": None, "state": PID_LEGACY}

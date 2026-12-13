@@ -765,6 +765,87 @@ if pidH:
     check("正常记录停止 rc=0", rc == 0, "rc=%s" % rc)
     check("正常记录进程退出", goneH, "rc=%s" % childH.poll())
 
+# ------------------------------------------------ 数值范围与文件大小上限
+print("== 范围与大小上限 ==")
+childI = spawn(["typecount.py", "--headless"])
+pidI = None
+for _ in range(50):
+    time.sleep(0.2)
+    r = tc.read_pid_record()
+    if r["state"] == tc.PID_OK and tc._process_created_epoch(r["pid"]) is not None:
+        pidI = r["pid"]
+        break
+check("范围用例守护进程起来", pidI is not None, str(pidI))
+
+if pidI:
+    good_i = int(tc._process_created_epoch(pidI))
+
+    def wb(body_bytes):
+        with open(tc.PID_FILE, "wb") as f:
+            f.write(body_bytes)
+
+    def log_len():
+        return os.path.getsize(tc.LOG_FILE) if os.path.exists(tc.LOG_FILE) else 0
+
+    def expect_bad(name, body_bytes):
+        wb(body_bytes)
+        rec = tc.read_pid_record()
+        before = log_len()
+        rc, raised = call_stop()
+        grew = log_len() > before
+        check(name + "→INVALID", rec["state"] == tc.PID_INVALID, rec["state"])
+        check(name + "→pid为None", rec["pid"] is None, str(rec["pid"]))
+        check(name + "→rc=2", rc == 2, "rc=%s" % rc)
+        check(name + "→不抛异常", not raised)
+        check(name + "→不改动进程", alive(pidI))
+        check(name + "→记录保留", os.path.exists(tc.PID_FILE))
+        check(name + "→日志有记录", grew)
+
+    # 边界内：4294967295（DWORD 最大值）应当解析成合法记录
+    wb(("%d\n%d" % (4294967295, good_i)).encode())
+    rec = tc.read_pid_record()
+    check("pid=4294967295→ok", rec["state"] == tc.PID_OK, rec["state"])
+    check("pid=4294967295→值正确", rec["pid"] == 4294967295, str(rec["pid"]))
+
+    # 越界：4294967296
+    expect_bad("pid=4294967296", ("%d\n%d" % (4294967296, good_i)).encode())
+
+    # 11 位数字
+    expect_bad("pid=11位", ("12345678901\n%d" % good_i).encode())
+
+    # 4301 位数字：不能走到 int()，也不能慢
+    t0 = time.time()
+    expect_bad("pid=4301位", ("9" * 4301 + "\n%d" % good_i).encode())
+    check("4301位→耗时<2秒", time.time() - t0 < 2.0, "%.2fs" % (time.time() - t0))
+
+    # 文件超过 64 字节
+    expect_bad("文件70字节", b"1" * 70)
+    expect_bad("文件1MB", b"9" * (1024 * 1024))
+
+    # 大量数字 + 异常内容组合
+    expect_bad("组合异常", b"#\t" + b"9" * 200 + b"\x00\n" + b"7" * 200)
+
+    # 正常记录仍要能解析
+    wb(("%d\n%d" % (pidI, good_i)).encode())
+    check("正常两行→ok", tc.read_pid_record()["state"] == tc.PID_OK)
+    wb(("%d\r\n%d\r\n" % (pidI, good_i)).encode())
+    check("CRLF→ok", tc.read_pid_record()["state"] == tc.PID_OK)
+    wb(("%d\n%d\n" % (pidI, good_i)).encode())
+    check("LF+末尾换行→ok", tc.read_pid_record()["state"] == tc.PID_OK)
+    wb(("%d\n%d" % (pidI, good_i)).encode())
+    check("无末尾换行→ok", tc.read_pid_record()["state"] == tc.PID_OK)
+
+    check("范围用例结束前进程仍活", alive(pidI))
+    rc, raised = call_stop()
+    goneI = False
+    for _ in range(50):
+        if childI.poll() is not None:
+            goneI = True
+            break
+        time.sleep(0.1)
+    check("正常记录停止 rc=0", rc == 0, "rc=%s" % rc)
+    check("正常记录进程退出", goneI, "rc=%s" % childI.poll())
+
 # ------------------------------------------------ ACL：逐条核对每个账户
 print("== ACL 已存在文件 ==")
 if os.name == "nt":
