@@ -121,6 +121,19 @@ LOG_MAX_BYTES = 1024 * 1024
 DATA_MAX_BYTES = 16 * 1024 * 1024
 
 
+def _handle_created_epoch(h):
+    """在已打开的句柄上读创建时间（Unix 秒）。读不到返回 None。"""
+    try:
+        c, e, k, u = wt.FILETIME(), wt.FILETIME(), wt.FILETIME(), wt.FILETIME()
+        if not kernel32.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(e),
+                                        ctypes.byref(k), ctypes.byref(u)):
+            return None
+        v = (c.dwHighDateTime << 32) | c.dwLowDateTime
+        return v / 1e7 - 11644473600.0        # FILETIME 起点 1601-01-01
+    except Exception:
+        return None
+
+
 def _process_created_epoch(pid):
     """拿某个进程的创建时间（Unix 秒）。拿不到返回 None。
 
@@ -131,23 +144,13 @@ def _process_created_epoch(pid):
     if not h:
         return None
     try:
-        c, e, k, u = wt.FILETIME(), wt.FILETIME(), wt.FILETIME(), wt.FILETIME()
-        if not kernel32.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(e),
-                                        ctypes.byref(k), ctypes.byref(u)):
-            return None
-        v = (c.dwHighDateTime << 32) | c.dwLowDateTime
-        return v / 1e7 - 11644473600.0        # FILETIME 起点 1601-01-01
-    except Exception:
-        return None
+        return _handle_created_epoch(h)
     finally:
         kernel32.CloseHandle(h)
 
 
-def _process_image_path(pid):
-    """进程可执行文件的完整路径。拿不到返回 None。"""
-    h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-    if not h:
-        return None
+def _handle_image_path(h):
+    """在已打开的句柄上读可执行文件全路径。读不到返回 None。"""
     try:
         buf = ctypes.create_unicode_buffer(1024)
         size = wt.DWORD(1024)
@@ -156,6 +159,15 @@ def _process_image_path(pid):
         return None
     except Exception:
         return None
+
+
+def _process_image_path(pid):
+    """进程可执行文件的完整路径。拿不到返回 None。"""
+    h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return None
+    try:
+        return _handle_image_path(h)
     finally:
         kernel32.CloseHandle(h)
 
@@ -368,6 +380,21 @@ def cmdline_is_ours(cmdline):
 OURS, NOT_OURS, UNKNOWN, GONE = "ours", "not_ours", "unknown", "gone"
 
 
+def _open_daemon(pid):
+    """打开「查询 + 结束 + 同步」三合一权限的句柄，返回 (句柄, 错误码)。
+
+    v1.4.1 第五轮起，核验身份、结束进程、等待退出都在这同一个句柄上做：
+    句柄开着期间进程对象不会消失、pid 不会被复用，从根上消掉
+    「核验完关句柄、再按 pid 打开」之间的竞态。
+    """
+    if not pid:
+        return None, ERROR_INVALID_PARAMETER
+    ctypes.set_last_error(0)
+    access = (PROCESS_QUERY_LIMITED_INFORMATION | 0x0001 | 0x00100000)  # QUERY|TERMINATE|SYNCHRONIZE
+    h = kernel32.OpenProcess(access, False, pid)
+    return (h or None), ctypes.get_last_error()
+
+
 def classify_daemon(pid, created=None):
     """判断 pid 到底是不是我们的统计进程，返回四种结果之一。
 
@@ -379,25 +406,27 @@ def classify_daemon(pid, created=None):
     这个区分很重要：只有 GONE 和 NOT_OURS 才能清理残留 pid 文件；
     UNKNOWN 必须保留记录并报警，不能因为「查不出来」就当「不是」。
     """
-    if not pid:
-        return GONE
-    ctypes.set_last_error(0)
-    h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    h, err = _open_daemon(pid)
     if not h:
-        err = ctypes.get_last_error()
         if err == ERROR_INVALID_PARAMETER:
             return GONE
         return UNKNOWN                      # 权限不足或未知错误：不能下结论
     try:
-        buf = ctypes.create_unicode_buffer(1024)
-        size = wt.DWORD(1024)
-        if not kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
-            return UNKNOWN
-        path = buf.value or ""
-    except Exception:
-        return UNKNOWN
+        return classify_handle(h, pid, created)
     finally:
         kernel32.CloseHandle(h)
+
+
+def classify_handle(h, pid, created=None):
+    """在**已经打开的句柄**上核对身份，不再重新打开进程。
+
+    句柄同时带查询、结束、同步权限，核验通过后调用方直接用同一个句柄结束
+    并等待，pid 在这中间被复用的风险就不存在了：只要句柄开着，这个进程对象
+    就不会消失，pid 也不会被系统重新分配。
+    """
+    path = _handle_image_path(h)
+    if not path:
+        return UNKNOWN
 
     name = os.path.basename(path).lower()
     if name == "typecount.exe":
@@ -414,7 +443,7 @@ def classify_daemon(pid, created=None):
         return NOT_OURS
 
     if created:
-        got = _process_created_epoch(pid)
+        got = _handle_created_epoch(h)
         if got is None:
             return UNKNOWN                  # 拿不到创建时间，无法核对
         if abs(got - created) > 2.0:
@@ -2238,13 +2267,7 @@ def _terminate(handle):
 
 
 def _open_for_terminate(pid):
-    """一次性申请 TERMINATE | SYNCHRONIZE，后面结束和等待都用这个句柄。
-
-    返回 (句柄, 错误码)。句柄为 None 时看错误码：
-      87 (ERROR_INVALID_PARAMETER) = 这个 pid 不存在（进程已经退出）
-      5  (ERROR_ACCESS_DENIED)     = 权限不足，无法确认它到底还在不在
-      其他                          = 未知错误
-    """
+    """兼容旧调用：只申请 TERMINATE | SYNCHRONIZE。"""
     ctypes.set_last_error(0)
     h = kernel32.OpenProcess(0x0001 | 0x00100000, False, pid)   # TERMINATE | SYNCHRONIZE
     return (h or None), ctypes.get_last_error()
@@ -2261,41 +2284,21 @@ def _wait_handle_exit(handle, timeout=5.0):
 
 
 def stop_daemon(timeout=5.0):
-    """按 pid 文件停掉后台统计：进程名/路径、命令行、创建时间逐项核对。
+    """按 pid 文件停掉后台统计：身份核验、结束、等待都在同一个句柄上完成。
 
-    核对不过就不动进程；任何一步无法确认（打不开进程、结束失败、等不到退出）
-    都保留 pid 文件并记错误，只有确认进程真的没了才删 pid 文件。
+    只打开一次进程（查询 + 结束 + 同步三合一权限），核验通过后直接用这个
+    句柄结束并等待，不在核验和结束之间重新打开——避免 pid 在那段时间被复用。
+    任何一步无法确认（打不开、读不到身份、结束失败、等不到退出）都保留 pid
+    文件并记错误，只有确认进程真的没了才删 pid 文件。
     """
     pid, created = read_pid_file()
     if not pid:
         print("没有在跑：找不到有效的 pid 记录")
         return 0
-    state = classify_daemon(pid, created)
-    if state == GONE:
-        print("pid %d 对应的进程已经不存在，清掉残留的 pid 记录" % pid)
-        try:
-            os.remove(PID_FILE)
-        except OSError:
-            pass
-        return 0
-    if state == NOT_OURS:
-        print("pid %d 现在被别的进程占用了（不是统计进程），没有动它，清掉过期的 pid 记录"
-              % pid)
-        try:
-            os.remove(PID_FILE)
-        except OSError:
-            pass
-        return 0
-    if state == UNKNOWN:
-        log_error("stop_daemon: 无法确认 pid=%d 的身份（权限不足或读取失败），未动进程" % pid)
-        print("无法确认 pid %d 是不是统计进程（权限不足或读取失败）；没有动任何进程，"
-              "pid 文件保留。可以用任务管理器看一下这个 pid，或稍后重试。" % pid)
-        return 1
-    h, err = _open_for_terminate(pid)
+    h, err = _open_daemon(pid)
     if not h:
         if err == ERROR_INVALID_PARAMETER:
-            # 核对通过但进程已经没了：pid 文件是残留，可以直接清
-            print("统计进程已经不在了（pid %d），清掉残留的 pid 记录" % pid)
+            print("pid %d 对应的进程已经不存在，清掉残留的 pid 记录" % pid)
             try:
                 os.remove(PID_FILE)
             except OSError:
@@ -2303,14 +2306,28 @@ def stop_daemon(timeout=5.0):
             return 0
         if err == ERROR_ACCESS_DENIED:
             log_error("stop_daemon: OpenProcess 权限不足 pid=%d" % pid)
-            print("没有权限结束 pid %d（Win32 错误码 5）：进程可能属于其他用户或"
-                  "以管理员身份运行。无法确认它是否退出，pid 文件保留。" % pid)
+            print("没有权限访问 pid %d（Win32 错误码 5）：进程可能属于其他用户或"
+                  "以管理员身份运行。无法确认身份，也没有动它，pid 文件保留。" % pid)
             return 1
         log_error("stop_daemon: OpenProcess 失败 pid=%d err=%d" % (pid, err))
-        print("打不开 pid %d（Win32 错误码 %d），无法确认它是否退出；pid 文件保留"
+        print("打不开 pid %d（Win32 错误码 %d），无法确认身份；没有动它，pid 文件保留"
               % (pid, err))
         return 1
     try:
+        state = classify_handle(h, pid, created)
+        if state == NOT_OURS:
+            print("pid %d 现在被别的进程占用了（不是统计进程），没有动它，"
+                  "清掉过期的 pid 记录" % pid)
+            try:
+                os.remove(PID_FILE)
+            except OSError:
+                pass
+            return 0
+        if state == UNKNOWN:
+            log_error("stop_daemon: 无法确认 pid=%d 的身份（读取失败），未动进程" % pid)
+            print("无法确认 pid %d 是不是统计进程（读取失败）；没有动任何进程，"
+                  "pid 文件保留。可以用任务管理器看一下这个 pid，或稍后重试。" % pid)
+            return 1
         ok, terr = _terminate(h)
         if not ok:
             log_error("stop_daemon: TerminateProcess 失败 pid=%d err=%d" % (pid, terr))

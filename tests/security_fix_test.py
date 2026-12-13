@@ -264,18 +264,18 @@ if real_pid:
     check("失败写入error.log", "TerminateProcess" in read_log())
 
     # OpenProcess 权限不足（真实句柄拿不到，模拟错误码）
-    orig_open = tc._open_for_terminate
-    tc._open_for_terminate = lambda p: (None, tc.ERROR_ACCESS_DENIED)
+    orig_open = tc._open_daemon
+    tc._open_daemon = lambda p: (None, tc.ERROR_ACCESS_DENIED)
     rc = tc.stop_daemon()
-    tc._open_for_terminate = orig_open
+    tc._open_daemon = orig_open
     check("权限不足→rc=1", rc == 1, "rc=%d" % rc)
     check("权限不足保留pid文件", os.path.exists(tc.PID_FILE))
     check("权限不足写日志", "权限不足" in read_log())
 
     # OpenProcess 其他错误
-    tc._open_for_terminate = lambda p: (None, 1234)
+    tc._open_daemon = lambda p: (None, 1234)
     rc = tc.stop_daemon()
-    tc._open_for_terminate = orig_open
+    tc._open_daemon = orig_open
     check("未知错误→rc=1", rc == 1, "rc=%d" % rc)
     check("未知错误保留pid文件", os.path.exists(tc.PID_FILE))
 
@@ -329,7 +329,7 @@ if real_pid:
     # 注意不能拿刚 wait 过的子进程 pid 来测：父进程还握着句柄时 OpenProcess 仍能成功。
     free_pid = None
     for cand in range(65000, 60000, -1):
-        h, err = tc._open_for_terminate(cand)
+        h, err = tc._open_daemon(cand)
         if h:
             tc.kernel32.CloseHandle(h)
         elif err == tc.ERROR_INVALID_PARAMETER:
@@ -347,6 +347,106 @@ if real_pid:
             tc.pid_is_our_daemon = orig_id
         check("进程已退出→rc=0", rc == 0, "rc=%d" % rc)
         check("进程已退出清pid文件", not os.path.exists(tc.PID_FILE))
+
+# ------------------------------------------------ 单句柄：核验与结束不再分两次打开
+print("== 单句柄核验 ==")
+child0 = spawn(["typecount.py", "--headless"])
+pid0 = None
+for _ in range(50):
+    time.sleep(0.2)
+    p, c = tc.read_pid_file()
+    if p and tc._process_created_epoch(p) is not None:
+        pid0 = p
+        break
+check("单句柄用例子进程起来", pid0 is not None, str(pid0))
+
+if pid0:
+    # 核验阶段若去重新打开进程（按 pid），这里会炸；只用句柄则不受影响
+    def boom(*a, **k):
+        raise AssertionError("核验时不应按 pid 重新打开进程")
+
+    orig_img, orig_created = tc._process_image_path, tc._process_created_epoch
+    tc._process_image_path = boom
+    tc._process_created_epoch = boom
+    try:
+        rc = tc.stop_daemon()
+    finally:
+        tc._process_image_path = orig_img
+        tc._process_created_epoch = orig_created
+    gone0 = False
+    for _ in range(50):
+        if child0.poll() is not None:
+            gone0 = True
+            break
+        time.sleep(0.1)
+    check("核验+结束走同一句柄 rc=0", rc == 0, "rc=%d" % rc)
+    check("单句柄停止成功", gone0, "rc=%s" % child0.poll())
+    check("单句柄清pid文件", not os.path.exists(tc.PID_FILE))
+
+# ------------------------------------------------ 身份读取失败四条路径
+print("== 身份读取失败 ==")
+child1 = spawn(["typecount.py", "--headless"])
+pid1 = None
+for _ in range(50):
+    time.sleep(0.2)
+    p, c = tc.read_pid_file()
+    if p and tc._process_created_epoch(p) is not None:
+        pid1 = p
+        break
+check("异常用例子进程起来", pid1 is not None, str(pid1))
+
+
+def left_alone(tag):
+    return (os.path.exists(tc.PID_FILE)
+            and tc._process_created_epoch(pid1) is not None)
+
+
+if pid1:
+    # 1) 打开进程被拒
+    orig_open = tc._open_daemon
+    tc._open_daemon = lambda p: (None, tc.ERROR_ACCESS_DENIED)
+    rc = tc.stop_daemon()
+    tc._open_daemon = orig_open
+    check("打开被拒→rc=1", rc == 1, "rc=%d" % rc)
+    check("打开被拒保留pid", left_alone("denied"))
+
+    # 2) QueryFullProcessImageNameW 失败
+    orig_img = tc._handle_image_path
+    tc._handle_image_path = lambda h: None
+    rc = tc.stop_daemon()
+    tc._handle_image_path = orig_img
+    check("映像路径读失败→rc=1", rc == 1, "rc=%d" % rc)
+    check("映像路径读失败保留pid", left_alone("img"))
+
+    # 3) PowerShell/CIM 查询失败
+    orig_cmd = tc._process_cmdline
+    tc._process_cmdline = lambda p: None
+    rc = tc.stop_daemon()
+    tc._process_cmdline = orig_cmd
+    check("CIM失败→rc=1", rc == 1, "rc=%d" % rc)
+    check("CIM失败保留pid", left_alone("cim"))
+
+    # 4) 创建时间读失败
+    orig_cr = tc._handle_created_epoch
+    tc._handle_created_epoch = lambda h: None
+    rc = tc.stop_daemon()
+    tc._handle_created_epoch = orig_cr
+    check("创建时间读失败→rc=1", rc == 1, "rc=%d" % rc)
+    check("创建时间读失败保留pid", left_alone("cr"))
+
+    check("四条失败都没杀进程", tc._process_created_epoch(pid1) is not None)
+    check("四条失败都写了日志", "无法确认" in read_log())
+
+    # 恢复后能正常停
+    rc = tc.stop_daemon()
+    gone1 = False
+    for _ in range(50):
+        if child1.poll() is not None:
+            gone1 = True
+            break
+        time.sleep(0.1)
+    check("恢复后正常停止 rc=0", rc == 0, "rc=%d" % rc)
+    check("恢复后进程退出", gone1, "rc=%s" % child1.poll())
 
 # ------------------------------------------------ ACL：逐条核对每个账户
 print("== ACL 已存在文件 ==")
@@ -387,31 +487,93 @@ if os.name == "nt":
         """把 icacls 括号串拆成权限集合，如 "OI)(CI)(F" → {OI, CI, F}。"""
         return set(re.findall(r"([A-Z]+)\)", "(" + (r or "") + ")"))
 
+    def account_of(kind, prin):
+        low = prin.lower()
+        if kind == "user":
+            return bool((user and user in low) or (sid and sid in low))
+        if kind == "system":
+            return "system" in low
+        if kind == "admin":
+            return "administrators" in low
+        return False
+
     def rights_of(pairs, kind):
         for prin, r in pairs.items():
-            low = prin.lower()
-            if kind == "user" and ((user and user in low) or (sid and sid in low)):
-                return r
-            if kind == "system" and "system" in low:
-                return r
-            if kind == "admin" and "administrators" in low:
+            if account_of(kind, prin):
                 return r
         return None
 
+    def acl_verdict(text, path):
+        """返回 {user/system/admin: 'F' 或 None}，供正反用例共用。"""
+        pairs = parse_aces(text, path)
+        return {k: rights_of(pairs, k) for k in ("user", "system", "admin")}
+
+    def all_f(verdict):
+        return all(v is not None and "F" in perms(v) for v in verdict.values())
+
     targets = [acl_dir] + [os.path.join(acl_dir, n)
                            for n in ("stats.json", "error.log", "daemon.pid")]
+    real = {}
     for p in targets:
         text = acl_lines(p)
-        pairs = parse_aces(text, p)
         name = os.path.basename(p) or "目录"
+        real[p] = text
         inherited = [ln.strip() for ln in text.splitlines() if "(I)(" in ln]
         check("%s 无继承ACE" % name, inherited == [], "left=%d" % len(inherited))
-        u = rights_of(pairs, "user")
-        s = rights_of(pairs, "system")
-        a = rights_of(pairs, "admin")
-        check("%s 用户有F" % name, "F" in perms(u), str(u))
-        check("%s SYSTEM有F" % name, "F" in perms(s), str(s))
-        check("%s 管理员有F" % name, "F" in perms(a), str(a))
+        v = acl_verdict(text, p)
+        check("%s 用户有F" % name, "F" in perms(v["user"]), str(v["user"]))
+        check("%s SYSTEM有F" % name, "F" in perms(v["system"]), str(v["system"]))
+        check("%s 管理员有F" % name, "F" in perms(v["admin"]), str(v["admin"]))
+        check("%s 整体判定通过" % name, all_f(v))
+
+    # ---- 反向用例：拿真实输出改一处，验证校验会失败
+    sample = targets[1]                      # stats.json 的真实输出
+    text = real[sample]
+    lines = text.splitlines()
+
+    def mutate(drop_kind=None, weaken_kind=None, weaken_right="(R)"):
+        # 先掐掉行首的文件路径再判账户：路径里含用户名，直接整行匹配会把
+        # 「BUILTIN\Administrators」那行误判成当前用户
+        out = []
+        for ln in lines:
+            s = ln.strip()
+            if s.startswith(sample):
+                s = s[len(sample):].strip()
+            low = s.lower()
+            kind = ("user" if (user and user in low) or (sid and sid in low)
+                    else "system" if "system" in low
+                    else "admin" if "administrators" in low else None)
+            if kind == drop_kind:
+                continue
+            if kind == weaken_kind:
+                ln = re.sub(r"\(F\)", weaken_right, ln, count=1)
+            out.append(ln)
+        return "\n".join(out)
+
+    check("反向：缺用户→失败", not all_f(acl_verdict(mutate(drop_kind="user"), sample)))
+    check("反向：缺SYSTEM→失败", not all_f(acl_verdict(mutate(drop_kind="system"), sample)))
+    check("反向：缺管理员→失败", not all_f(acl_verdict(mutate(drop_kind="admin"), sample)))
+    check("反向：用户仅R→失败",
+          not all_f(acl_verdict(mutate(weaken_kind="user"), sample)))
+    check("反向：SYSTEM仅R→失败",
+          not all_f(acl_verdict(mutate(weaken_kind="system"), sample)))
+    check("反向：管理员仅R→失败",
+          not all_f(acl_verdict(mutate(weaken_kind="admin"), sample)))
+
+    # 权限不能串账户：用户有 F、管理员只有 R，判定必须失败且只失败在管理员
+    v = acl_verdict(mutate(weaken_kind="admin"), sample)
+    check("反向：不把用户的F算给管理员",
+          "F" in perms(v["user"]) and "R" in perms(v["admin"]) and not all_f(v),
+          "%s / %s" % (v["user"], v["admin"]))
+    # 只有用户有 F，另外两方都缺：必须失败
+    two_missing = "\n".join([ln for ln in lines
+                             if not (("system" in ln.lower()) or ("administrators" in ln.lower()))])
+    v = acl_verdict(two_missing, sample)
+    check("反向：只剩用户F→失败",
+          "F" in perms(v["user"]) and not all_f(v),
+          "%s/%s/%s" % (v["user"], v["system"], v["admin"]))
+    # 正确配置必须通过（同一份真实输出）
+    check("正向：真实输出通过", all_f(acl_verdict(real[sample], sample)))
 else:
     check("ACL 用例仅 Windows", True)
 
