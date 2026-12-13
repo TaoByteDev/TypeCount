@@ -1,0 +1,136 @@
+TypeCount v1.3.5 全量测试输出（2026-12-13 17:53:53）
+===== concurrency_test.py =====
+[1] naive-natural  : sent=200000  lost=0      (window too narrow this round)
+[2] naive-injected : sent=30000   lost=14443  -> BUG REPRODUCED
+[3] locked-slow    : sent=5000    captured=5000   lost=0      -> PASS
+[4] report-failure : report_shown=False (want False) cooldown=299s busy=False
+[5] report-retry   : report_shown=True (want True)
+[6] internal-except: started=True report_shown=False (want False) cooldown=300s (want ~300) busy=False
+[7] mark-then-crash: report_shown=False (want False) cooldown=300s (want ~300)
+[8] real-window-ok : report_shown=True (want True) busy=False (want False)
+[9] start-failure  : started=False (want False) busy=False (want False) cooldown=300s (want ~300)
+[10] retry-after-fail: again=True (want True) report_shown=True (want True) still-blocked=True
+[11] tk-callback-exc: started=True report_shown=False (want False) cooldown=300s (want ~300) busy=False
+RESULT: ALL EXPECTED
+exit=0
+
+===== ui_test.py =====
+[1] ok-click     : text=True tagged=True closed=True 
+[2] copy-click   : tagged=True label='已复制' -> '复制文字版' clipboard=True 
+[3] hover-text   : base=#ffffff hover=#f1f4f9 back=#ffffff cursor='hand2' 
+[4] theme-light  : bg=#eef1f6 (want #eef1f6) items=67 
+[5] theme-dark   : bg=#0d0f14 (want #0d0f14) items=67 
+[6.0] rows-0    : height=628 placeholder=True polygons=22 
+[6.1] rows-1    : height=628 placeholder=False polygons=24 
+[6.4] rows-4    : height=718 placeholder=False polygons=30 
+[7] rows-grow    : 4 条更高、0 与 1 条等高 -> True (628/628/718)
+[8] no-inject-net: hits=none
+RESULT: ALL EXPECTED
+exit=0
+
+===== tray_test.py =====
+1a status-text       : PASS ['初始化中', '正在监听', '已暂停', '监听异常', '正在退出']
+1b transitions       : PASS resume=True pause=True pause2=False
+2a paused-no-count   : PASS keys=0 dropped=500
+2b resume-counts     : PASS keys=300
+3a no-loss-no-dup    : PASS seen=24000 keys=1941 dropped=22059 sum=24000 want=24000
+4a tray-add          : PASS start=True added=True hwnd=True
+4b tray-paused-icon  : PASS modify=True
+4c tray-clean        : PASS added=False hwnd=None
+5 tray-fail-clean    : PASS start=False added=False hwnd=None
+6 hook-start-stop    : PASS start=True tid=93628 stopped=True handle=None alive=False
+7 hook-before-fail   : PASS start=False handle=None alive=False
+8 no-duplicate-hook  : PASS start=True installs=1 hook=True
+9a pause-keeps-data  : PASS keys=1234 want=1234
+9b restart-keep      : PASS keys=1234
+9c broken-file-safe  : PASS loading broken json did not raise
+10 flusher-no-loss   : PASS added=3000 want=3000 pending=0
+11 ui-status-text    : PASS toggle=暂停监听/恢复监听
+12 ui-status-distinct : PASS ● 正在监听 / ● 已暂停 / ● 初始化中 / ● 监听异常 / ● 正在退出
+13 ui-error-not-green : PASS #c62828 vs #1f9d55
+14 close-hides-not-exits : PASS state=withdrawn
+15 reopen-same-window : PASS state=normal
+RESULT: ALL EXPECTED
+exit=0
+
+===== state_test.py =====
+== 状态准入 ==
+1 init-no-count        : PASS keys=0 dropped=0 rejected=600 seen=600
+2 listening-counts     : PASS keys=600 back=300 seen=600
+3 paused-no-count      : PASS keys=0 dropped=600 rejected=0 seen=600
+4 error-no-count       : PASS keys=0 dropped=0 rejected=600 seen=600
+5 quit-no-count        : PASS keys=0 dropped=0 rejected=600 seen=600
+6 concurrent-switch    : PASS seen=24000 keys=928 admitted=928 dropped=15072 rejected=8000
+7 pause-semantics      : PASS pause=True again=False resume=True keys=2 dropped=50
+8 error-recover        : PASS rejected=20 keys-after-recover=20
+
+共 8 条，失败 0 条
+RESULT: ALL EXPECTED
+exit=0
+
+===== resource_test.py =====
+1 stop-idempotent        : PASS ex= hwnd=None added=False icon=None
+2 loop-no-leak           : PASS started=20 gdi 4->4 user 1->1
+3 icons-destroyed        : PASS start=True destroy_calls=2 distinct=2
+4 double-start           : PASS a=True b=True hwnd 16723474->16789010
+5 icon-load-fail         : PASS start=False hwnd=None added=False icon=None
+6 nim-add-fail           : PASS start=False hwnd=None added=False icons=None/None
+7 shared-icon-kept       : PASS start=False destroy_calls=[]
+8 window-destroyed       : PASS before=True after=False
+
+共 8 条，失败 0 条
+RESULT: ALL EXPECTED
+exit=0
+
+===== message_loop_test.py =====
+1 quit-zero            : PASS gone=True state=listening log_err=False
+2 error-minus1         : PASS gone=True state=error code_logged=True
+3 error-cleans-tray    : PASS gone=True added=False hwnd=None icons=None
+4 real-quit            : PASS start=True stop=True state=listening
+
+共 4 条，失败 0 条
+RESULT: ALL EXPECTED
+exit=0
+
+===== icon_test.py =====
+1 ico-sizes        : PASS ok=True sizes=[16, 24, 32, 48, 64, 128, 256]
+2 paused-sizes     : PASS ok=True sizes=[16, 24, 32, 48, 64, 128, 256]
+3 png-source       : PASS size=(1254, 1254)
+4 window-icon      : PASS mounted=True readable=True path=<REPO>\assets\typecount.ico
+5 tray-icon        : PASS started=True freed=True
+6 missing-grace    : PASS path=None mounted=False started=True fallback=True
+
+共 6 条，失败 0 条
+RESULT: ALL EXPECTED
+exit=0
+
+===== preview_test.py =====
+%TEMP%\tc_preview_check.png  1922 bytes
+1 canvas-size        : PASS size=(432, 576) want=(432, 576)
+2 dark-row-normal    : PASS bad=[]
+3 light-row-paused   : PASS bad=[]
+4 rows-differ        : PASS diff=255
+
+共 4 条，失败 0 条
+RESULT: ALL EXPECTED
+exit=0
+
+===== soak_test.py --minutes 2 =====
+== 开始长跑：2.0 分钟，5.0 键/秒，数据目录 %TEMP%\tc_soak
+ elapsed  privateMB       wsMB     cpu%      saved     jsonKB
+    30.0      12.39      21.26     0.10        126        0.3
+    60.0      12.41      21.31     0.10        276        0.3
+    90.0      12.41      21.32     0.10        426        0.3
+   120.0      12.41      21.32     0.10        576        0.3
+
+== 结果 ==
+发出按键 : 600
+落盘累计 : 600
+存储总数 : 600
+跑时长   : 2.0 分钟
+私有内存 : 首段 12.39 MB / 末段 12.41 MB / 漂移 +0.02 MB
+计数校验 : 通过（零丢失）
+内存校验 : 通过（无持续上涨）
+RESULT: ALL EXPECTED
+exit=0
+

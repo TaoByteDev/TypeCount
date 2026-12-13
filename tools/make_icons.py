@@ -102,21 +102,20 @@ def from_png(path):
 
 
 def preview(normal, paused, out_path):
-    """深色/浅色两种底上排 256 / 48 / 32 / 16，检查小尺寸下认不认得。"""
+    """深色底一行放正常态，浅色底一行放暂停态，各自排 256 / 48 / 32 / 16。"""
     pad = 16
     sizes = [256, 48, 32, 16]
+    row_h = 256 + pad * 2
     w = sum(sizes) + pad * (len(sizes) + 1)
-    h = 256 + pad * 3
-    canvas = Image.new("RGB", (w, h * 2), (18, 20, 26))
-    ImageDraw.Draw(canvas).rectangle([0, h, w, h * 2], fill=(240, 241, 245))
-    for row, bg in enumerate((None, None)):
-        y = pad + row * h
-        if row == 1:
-            y = h + pad
+    h = row_h * 2
+    canvas = Image.new("RGB", (w, h), (18, 20, 26))
+    ImageDraw.Draw(canvas).rectangle([0, row_h, w, h], fill=(240, 241, 245))
+    for row, img in enumerate((normal, paused)):
+        y0 = row * row_h
         x = pad
         for s in sizes:
-            tile = normal.resize((s, s), Image.LANCZOS)
-            canvas.paste(tile, (x, y + (256 - s) // 2), tile)
+            tile = img.resize((s, s), Image.LANCZOS)
+            canvas.paste(tile, (x, y0 + pad + (256 - s) // 2), tile)
             x += s + pad
     canvas.save(out_path)
     print("%s  %d bytes" % (out_path, os.path.getsize(out_path)))

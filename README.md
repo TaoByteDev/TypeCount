@@ -2,7 +2,9 @@
 
 Windows 下的小工具：后台静默记录今天按了多少键（中英文、数字、标点、表情面板全算），每晚 **22:00** 弹一张卡片告诉你今天打了多少。只计数，不记录你打了什么。
 
-当前版本 **v1.3.4**：加了系统托盘和主界面，可以随时暂停/恢复监听，界面上写清当前是「正在监听 / 已暂停 / 初始化中 / 监听异常 / 正在退出」。平时不进 Tk，托盘常驻约 14 MB，打开界面才涨到 20 MB 左右。
+当前版本 **v1.3.5**：加了系统托盘和主界面，可以随时暂停/恢复监听，界面上写清当前是「正在监听 / 已暂停 / 初始化中 / 监听异常 / 正在退出」。平时不进 Tk，托盘常驻约 14 MB，打开界面才涨到 20 MB 左右。
+
+v1.3.5 修的是预览图：深色底那行放正常态、浅色底那行放暂停态，两行都排 256/48/32/16。
 
 v1.3.4 换了新图标：深海军蓝底 + 电光蓝 T 键帽 + 数据柱，一张设计稿出 7 档尺寸的 ico，主窗口和托盘共用同一套，图标缺失时窗口照开、托盘退回系统图标。
 
@@ -70,6 +72,7 @@ tests/state_test.py       8 条：五个监听状态的准入、白名单恒等�
 tests/resource_test.py    8 条：托盘图标/窗口句柄的释放、幂等 stop、三条初始化失败路径
 tests/message_loop_test.py 4 条：GetMessageW 返回 0 / -1 的退出语义、异常进 ST_ERROR、异常时清托盘
 tests/icon_test.py        6 条：ico 的 7 档尺寸、源图、窗口挂载、托盘加载与释放、缺文件退化
+tests/preview_test.py     4 条（要 Pillow）：预览图深色行正常态、浅色行暂停态、四个尺寸都在
 assets/typecount.ico      正常态图标，含 16/24/32/48/64/128/256
 assets/typecount_paused.ico 暂停态图标（去色压暗版），同样 7 档
 assets/typecount_src.png  图标源图 1254×1254，方便以后重出
@@ -112,10 +115,11 @@ python tests/state_test.py
 python tests/resource_test.py
 python tests/message_loop_test.py
 python tests/icon_test.py
+python tests/preview_test.py
 python tests/soak_test.py --minutes 2 --kps 5
 ```
 
-八条都预期输出 `RESULT: ALL EXPECTED`、退出码 0。长跑要真泡时间就把 `--minutes` 调大，`--csv` 存采样表：
+九条都预期输出 `RESULT: ALL EXPECTED`、退出码 0。长跑要真泡时间就把 `--minutes` 调大，`--csv` 存采样表：
 
 ```bat
 python tests/soak_test.py --minutes 480 --kps 5 --sample 300 --csv docs/soak-8h.csv
