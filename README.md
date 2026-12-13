@@ -2,7 +2,9 @@
 
 Windows 下的小工具：后台静默记录今天按了多少键（中英文、数字、标点、表情面板全算），每晚 **22:00** 弹一张卡片告诉你今天打了多少。只计数，不记录你打了什么。
 
-当前版本 **v1.3.3**：加了系统托盘和主界面，可以随时暂停/恢复监听，界面上写清当前是「正在监听 / 已暂停 / 初始化中 / 监听异常 / 正在退出」。平时不进 Tk，托盘常驻约 14 MB，打开界面才涨到 20 MB 左右。
+当前版本 **v1.3.4**：加了系统托盘和主界面，可以随时暂停/恢复监听，界面上写清当前是「正在监听 / 已暂停 / 初始化中 / 监听异常 / 正在退出」。平时不进 Tk，托盘常驻约 14 MB，打开界面才涨到 20 MB 左右。
+
+v1.3.4 换了新图标：深海军蓝底 + 电光蓝 T 键帽 + 数据柱，一张设计稿出 7 档尺寸的 ico，主窗口和托盘共用同一套，图标缺失时窗口照开、托盘退回系统图标。
 
 v1.3.3 修的是消息循环的退出语义：`GetMessageW` 返回 0 当正常退出、返回 -1 当异常，异常时状态推到「监听异常」并记下 Win32 错误码，两种情况都会把键盘钩子和托盘窗口清干净，正常退出不会被误判成监听出错。
 
@@ -56,7 +58,7 @@ assets/typecount_paused.ico  托盘图标：暂停态
 启动后台统计.vbs          静默拉起托盘版（开机自启指向它）
 看今天统计.vbs            立刻弹统计卡片
 关闭后台统计.bat          按 pid 精确停止，不误杀其他 Python 程序
-tools/make_icons.py       离线生成上面两个 ico（开发时跑一次，运行时不依赖 Pillow）
+tools/make_icons.py       离线生成上面两个 ico；带 --png 从设计稿出图，带 --preview 出预览
 tools/mem_watch.py        只读采样某个正在运行的进程内存，量真实驻留
 docs/开发历程.md          需求、架构、踩坑记录、v1.1 ~ v1.3.3 修改与测试
 docs/送审须知.md          给审查方的导读
@@ -67,6 +69,10 @@ tests/soak_test.py        长跑：合成按键走真实 on_key/flush_once 路�
 tests/state_test.py       8 条：五个监听状态的准入、白名单恒等式、多线程状态切换不重不漏
 tests/resource_test.py    8 条：托盘图标/窗口句柄的释放、幂等 stop、三条初始化失败路径
 tests/message_loop_test.py 4 条：GetMessageW 返回 0 / -1 的退出语义、异常进 ST_ERROR、异常时清托盘
+tests/icon_test.py        6 条：ico 的 7 档尺寸、源图、窗口挂载、托盘加载与释放、缺文件退化
+assets/typecount.ico      正常态图标，含 16/24/32/48/64/128/256
+assets/typecount_paused.ico 暂停态图标（去色压暗版），同样 7 档
+assets/typecount_src.png  图标源图 1254×1254，方便以后重出
 tests/tray_test.py        15 条断言：状态机、暂停不计数、并发暂停账目闭合、真托盘、托盘失败、
                           钩子启停、界面文字状态、关窗只隐藏、反复开关不重复装钩、数据完整性
 ```
@@ -105,10 +111,11 @@ python tests/tray_test.py
 python tests/state_test.py
 python tests/resource_test.py
 python tests/message_loop_test.py
+python tests/icon_test.py
 python tests/soak_test.py --minutes 2 --kps 5
 ```
 
-七条都预期输出 `RESULT: ALL EXPECTED`、退出码 0。长跑要真泡时间就把 `--minutes` 调大，`--csv` 存采样表：
+八条都预期输出 `RESULT: ALL EXPECTED`、退出码 0。长跑要真泡时间就把 `--minutes` 调大，`--csv` 存采样表：
 
 ```bat
 python tests/soak_test.py --minutes 480 --kps 5 --sample 300 --csv docs/soak-8h.csv

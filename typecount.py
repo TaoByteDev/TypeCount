@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-打字统计 TypeCount  v1.3.3
+打字统计 TypeCount  v1.3.4
 ----------------
 后台静默监听全局按键（中文、英文、数字、符号、表情面板全都算），
 每 5 秒把增量落盘，每晚 22:00 弹出「今天打了多少」。
@@ -24,7 +24,7 @@ import threading
 import time
 import traceback
 
-VERSION = "1.3.3"
+VERSION = "1.3.4"
 
 REPORT_HOUR = int(os.environ.get("TYPECOUNT_REPORT_HOUR", "22"))
 FLUSH_SEC = 5.0
@@ -519,6 +519,8 @@ def render_report(store, date_key=None, on_ready=None, parent=None):
 
     root = tk.Toplevel(parent) if parent is not None else tk.Tk()
     root.title("打字统计")
+    if parent is None:
+        apply_window_icon(root)
     root.configure(bg=bg)
     root.resizable(False, False)
     root.attributes("-topmost", True)
@@ -955,6 +957,26 @@ class WNDCLASSW(ctypes.Structure):
 
 def assets_dir():
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+
+
+def window_icon_path():
+    """主窗口图标就用托盘那个 ico，保证两边是同一套视觉。缺文件返回 None。"""
+    p = os.path.join(assets_dir(), "typecount.ico")
+    return p if os.path.isfile(p) else None
+
+
+def apply_window_icon(window):
+    """给 Tk 窗口挂图标。图标缺失或 Tk 不认，都不许影响主程序，返回是否挂上。"""
+    p = window_icon_path()
+    if not p:
+        log_error("window icon missing: %s" % os.path.join(assets_dir(), "typecount.ico"))
+        return False
+    try:
+        window.iconbitmap(default=p)
+        return True
+    except Exception as e:
+        log_error("window icon failed: %s" % e)
+        return False
 
 
 class Tray(object):
@@ -1447,6 +1469,7 @@ class App(object):
             return self.root
         self.root = tk.Tk()
         self.root.title("打字统计")
+        apply_window_icon(self.root)
         self.root.resizable(False, False)
         self.root.protocol("WM_DELETE_WINDOW", self.hide)
         self._build()
