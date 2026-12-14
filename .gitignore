@@ -9,3 +9,22 @@ build/
 build_test/
 dist/
 dist-installer/
+
+# 安装包与历史构建目录（一律不入库）
+dist-installer.prev*/
+dist-installer.prev-*/
+*.exe
+*.dll
+*.pyd
+
+# 运行时产生的数据结构（不要提交测试/用户数据）
+docs/soak-24h.csv
+docs/soak-24h.log
+docs/soak-r2/
+*.broken-*
+
+# 覆盖 stats.json 在仓库内出现的情况（数据目录通常不在仓库里）
+**/stats.json
+**/stats.json.tmp
+**/daemon.pid
+**/error.log

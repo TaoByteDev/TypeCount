@@ -299,6 +299,21 @@ def _write_pid():
 PID_OK, PID_LEGACY, PID_INVALID, PID_MISSING = "ok", "legacy", "invalid", "missing"
 
 
+def _write_pid_retry(tries=2, gap=0.2):
+    """写 pid 记录失败时重试一次，还失败就明确记日志。
+
+    以前调用点不看返回值：pid 文件没写成功也照常跑，用户 `--stop` 时找不到
+    记录，只能去任务管理器杀进程。现在至少让 error.log 里有一句话。
+    """
+    for i in range(max(1, tries)):
+        if _write_pid():
+            return True
+        if i + 1 < tries:
+            time.sleep(gap)
+    log_error("pid 记录写入失败：--stop/关闭脚本将无法按记录结束本进程（托盘退出仍可用）")
+    return False
+
+
 def _valid_created(v):
     """创建时间必须是有限的正数，0 / None / NaN / inf 都不算。"""
     if isinstance(v, bool) or not isinstance(v, (int, float)):
@@ -678,15 +693,42 @@ class Store:
         self.data = {"days": {}}
         self.load()
 
+    _BROKEN_KEPT = [0]
+
+    def _preserve_broken(self, why):
+        """把读不动的 stats.json 改名留档，避免下一次 save 直接把它覆盖成空数据。
+
+        旧行为是一句 `except: pass` 之后照常启动，5 秒后落盘就把损坏文件覆盖掉，
+        用户的统计彻底没了。现在改成：文件挪到 stats.json.broken-<时间>-<原因>，
+        原路径留给新数据，坏文件本身不删，能人工抢救。
+        """
+        if self._BROKEN_KEPT[0] >= 3:
+            return None
+        try:
+            stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+            bak = "%s.broken-%s-%s" % (DATA_FILE, stamp, why)
+            os.replace(DATA_FILE, bak)
+            self._BROKEN_KEPT[0] += 1
+            return bak
+        except Exception:
+            return None
+
     def load(self):
         try:
-            if os.path.getsize(DATA_FILE) > DATA_MAX_BYTES:
-                log_error("stats.json 体积异常（>%d 字节），本次不加载"
-                          % DATA_MAX_BYTES)
+            size = os.path.getsize(DATA_FILE)
+        except OSError:
+            return          # 文件不存在：正常首次启动
+        try:
+            if size > DATA_MAX_BYTES:
+                bak = self._preserve_broken("too-large")
+                log_error("stats.json 体积异常（%d 字节 > %d），已留档到 %s，本次不加载"
+                          % (size, DATA_MAX_BYTES, bak))
                 return
             with open(DATA_FILE, "r", encoding="utf-8") as f:
                 d = json.load(f)
             if not isinstance(d, dict) or not isinstance(d.get("days"), dict):
+                bak = self._preserve_broken("bad-schema")
+                log_error("stats.json 结构不对（缺 days），已留档到 %s" % bak)
                 return
             days = {}
             for k, v in d["days"].items():
@@ -697,7 +739,8 @@ class Store:
                     days[k] = c
             self.data = {"days": days}
         except Exception:
-            pass
+            bak = self._preserve_broken("unreadable")
+            log_error("stats.json 解析失败，已留档到 %s" % bak)
 
     def day(self, key=None):
         key = key or today_key()
@@ -710,18 +753,25 @@ class Store:
 
     def save(self):
         with self.lock:
+            days = self.data["days"]
+            # 只序列化最近 KEEP_DAYS 天：旧行为是先把内存里的旧天删掉再落盘，
+            # 一旦写盘失败，内存里的历史也一起没了。改成切副本，落盘成功再裁剪。
+            keep = sorted(days)[-KEEP_DAYS:]
+            payload = {"days": {k: days[k] for k in keep}}
             try:
-                days = self.data["days"]
-                if len(days) > KEEP_DAYS:
-                    for k in sorted(days)[:-KEEP_DAYS]:
-                        days.pop(k, None)
                 ensure_data_dir()
                 tmp = DATA_FILE + ".tmp"
                 with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(self.data, f, ensure_ascii=False, separators=(",", ":"))
+                    json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+                    f.flush()
+                    os.fsync(f.fileno())   # rename 只保证原子，掉电要靠 fsync 才落盘
                 os.replace(tmp, DATA_FILE)
             except Exception:
                 log_error()
+                return False
+            for k in [k for k in days if k not in keep]:
+                days.pop(k, None)
+            return True
 
     def forget_apps(self, dry_run=False):
         """只清 apps 字段，keys / hourly / backspace / active_seconds 一律不动。
@@ -971,6 +1021,10 @@ def on_key(vk):
 HOOK_REF = [None]
 HOOK_HANDLE = [None]
 HOOK_ERR = [0]
+# 钩子回调里的异常次数：以前是一句 except: pass，回调炸了没人知道，表现是
+# 「程序在跑但完全不计数」。现在保留吞异常（不能让它冒到系统回调外层），
+# 但计数 + 限流写进 error.log，出问题能查。
+HOOK_EXC = [0]
 
 
 def _hook_proc(nCode, wParam, lParam):
@@ -979,7 +1033,9 @@ def _hook_proc(nCode, wParam, lParam):
             kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
             on_key(int(kb.vkCode))
     except Exception:
-        pass
+        HOOK_EXC[0] += 1
+        if HOOK_EXC[0] == 1 or HOOK_EXC[0] % 1000 == 0:
+            log_error("钩子回调异常（累计第 %d 次），该次按键已跳过" % HOOK_EXC[0])
     return user32.CallNextHookEx(None, nCode, wParam, lParam)
 
 
@@ -1800,13 +1856,34 @@ def stable_tag(s):
     return "%08x" % h
 
 
+MUTEX_HANDLE = [None]
+
+
+def _release_mutex():
+    h = MUTEX_HANDLE[0]
+    MUTEX_HANDLE[0] = None
+    if h:
+        try:
+            kernel32.CloseHandle(h)
+        except Exception:
+            pass
+
+
 def single_instance_guard():
     tag = stable_tag(DATA_DIR.lower())
     name = "Local\\TypeCount_%s" % tag
     ctypes.set_last_error(0)
     h = kernel32.CreateMutexW(None, False, name)
     if ctypes.get_last_error() == 183:
+        # 已经有同名实例：把自己的句柄关掉再返回，避免句柄泄漏
+        try:
+            kernel32.CloseHandle(h)
+        except Exception:
+            pass
         return None
+    MUTEX_HANDLE[0] = h
+    import atexit
+    atexit.register(_release_mutex)
     return h
 
 
@@ -1904,7 +1981,7 @@ def run_daemon():
     # ST_ERROR，这里不能把它盖回「正在监听」
     if LISTENER.get() == ST_INIT:
         LISTENER.set(ST_LISTEN)
-    _write_pid()
+    _write_pid_retry()
     import atexit
     atexit.register(_remove_pid)
     prev = time.time()
@@ -2017,7 +2094,7 @@ class App(object):
         # 同上：消息循环若已异常退出，状态是 ST_ERROR，不能再改成「正在监听」
         if LISTENER.get() == ST_INIT:
             LISTENER.set(ST_LISTEN)
-        _write_pid()
+        _write_pid_retry()
         self.start_flusher()
 
         # 平时不进 Tk：光托盘 + 钩子大概 12 MB，拉起 Tk 要多背 8 MB 左右。

@@ -138,10 +138,14 @@ python tests/resource_test.py
 python tests/message_loop_test.py
 python tests/icon_test.py
 python tests/preview_test.py
+python tests/privacy_test.py
+python tests/safety_test.py
+python tests/security_fix_test.py
+python tests/robustness_test.py
 python tests/soak_test.py --minutes 2 --kps 5
 ```
 
-九条都预期输出 `RESULT: ALL EXPECTED`、退出码 0。长跑要真泡时间就把 `--minutes` 调大，`--csv` 存采样表：
+十二条都预期输出 `RESULT: ALL EXPECTED`、退出码 0（`privacy_test` 里依赖 `dist/` 的两条在未打包时标 SKIP）。`robustness_test.py` 是 v1.4.2 新增的：坏 stats.json 留档、写盘失败不丢内存历史、钩子回调异常计数与日志、单实例互斥量释放。长跑要真泡时间就把 `--minutes` 调大，`--csv` 存采样表：
 
 ```bat
 python tests/soak_test.py --minutes 480 --kps 5 --sample 300 --csv docs/soak-8h.csv
