@@ -1,23 +1,24 @@
 ﻿# -*- coding: utf-8 -*-
 <# 第二轮长跑启动器（由 Windows 任务计划程序托管，不依附任何终端）。
 
-职责：
- 1 预检（磁盘、路径前缀、目标目录、旧数据隔离快照）；
- 2 起 soak_test.py（独立进程、隐藏窗口、不继承控制台输出）；
- 3 同时起 observer.py 收尸（拿真实退出码）；
- 4 每 60 秒写心跳，供 watchdog 判断；
- 5 结束后写 exit.json（退出码、实际时长、是否跑满）。
+v2 修订（针对独立审查）：
+ - 默认 DataRoot 改成仓库旁边的持久目录，不再落在 %TEMP%，与"禁止 Temp"预检规则一致
+ - 新一段启动前把上一段证据归档到 OutRoot\history\<run_id>，不再互相覆盖
+ - 退出码双通道核对：内核 GetExitCodeProcess + observer 的 EXIT 事件（按 run_id 匹配）
+ - 心跳带磁盘余量，低于 1GB 时写警告
 
 参数：
-  -RunIdBase r2-20261215-0900   必填，实际 run_id 会再拼上启动时刻
+  -RunIdBase r2-real            必填，实际 run_id 再拼启动时刻
   -Minutes 1440                 跑多久（分钟）
   -Kps 5                        注入速率
-  -OutRoot <repo>\\docs\\soak-r2 证据目录
-  -DataRoot %TEMP%\\tc_r2        数据根（必须以此结尾的目录）
-  -SkipObserver                 调试用，不推荐
-  -SelfCheckOnly                T0 用：只做预检，不起进程
+  -OutRoot                      证据目录，默认 <repo>\docs\soak-r2
+  -DataRoot                     数据根，默认 <repo 上一级>\soak-data（持久目录，非 Temp）
+  -ArchiveOnly                  只归档上一段证据后退出（测试用）
+  -SelfCheckOnly                只做预检，不起进程
+  -AllowLowDisk                 仅机制验证用：磁盘不足时允许启动，但预检记 waived
 
-退出码：0 跑满；10 未跑满；11 进程异常退出；12 单实例冲突；13 磁盘不足；14 数据目录不可写；15 预检失败
+退出码：0 跑满；10 未跑满；11 进程异常退出；12 单实例冲突；13 磁盘不足；
+        14 数据目录不可写/不合规；15 预检失败
 #>
 param(
     [Parameter(Mandatory = $true)][string]$RunIdBase,
@@ -27,7 +28,7 @@ param(
     [string]$DataRoot = "",
     [switch]$SkipObserver,
     [switch]$SelfCheckOnly,
-    # 仅用于机制验证（T1~T4）：磁盘不足时仍允许短跑，但预检结果里如实记 waived
+    [switch]$ArchiveOnly,
     [switch]$AllowLowDisk,
     [string]$HeartbeatIntervalSeconds = "20",
     [double]$ObserverIntervalSeconds = 300
@@ -38,7 +39,9 @@ $Repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $Py = "C:\Users\38251\AppData\Local\Programs\Python\Python313\python.exe"
 if (-not (Test-Path $Py)) { $Py = (Get-Command python.exe).Source }
 if (-not $OutRoot) { $OutRoot = Join-Path $Repo "docs\soak-r2" }
-if (-not $DataRoot) { $DataRoot = Join-Path $env:TEMP "tc_r2" }
+# 默认数据根：与仓库同级（仓库在 D:\TypeCountSoak\repo 时就是 D:\TypeCountSoak\soak-data）
+# 不放 %TEMP%：系统存储感知会在低磁盘时清理临时目录，长跑数据会被清掉。
+if (-not $DataRoot) { $DataRoot = Join-Path (Split-Path -Parent $Repo) "soak-data" }
 
 New-Item -ItemType Directory -Force -Path $OutRoot | Out-Null
 $LogPath = Join-Path $OutRoot "launcher.log"
@@ -50,12 +53,60 @@ function Log($msg) {
     Write-Output $line
 }
 
-function Write-Heartbeat($stage, $pid_, $runId) {
-    $obj = [ordered]@{ ts = (Get-Date -Format "yyyy-MM-ddTHH:mm:ss"); epoch = [int][DateTimeOffset]::UtcNow.ToUnixTimeSeconds();
-                       pid = $PID; stage = $stage; target_pid = $pid_; run_id = $runId }
+function Write-Heartbeat($stage, $pid_, $runId, $freeGB) {
+    $obj = [ordered]@{
+        ts = (Get-Date -Format "yyyy-MM-ddTHH:mm:ss")
+        epoch = [int][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        pid = $PID; stage = $stage; target_pid = $pid_; run_id = $runId
+        data_root = $DataRoot; disk_free_gb = $freeGB
+    }
     $tmp = "$Heartbeat.tmp"
     ($obj | ConvertTo-Json -Compress) | Set-Content -Path $tmp -Encoding utf8
     Move-Item -Force -LiteralPath $tmp -Destination $Heartbeat
+}
+
+# 数据目录策略：绝对路径、不能含 Temp/tmp 段、不能是老的 tc_soak 目录、不能落在仓库里
+function Get-DataRootProblem($root) {
+    if (-not $root) { return "empty" }
+    if (-not [System.IO.Path]::IsPathRooted($root)) { return "relative" }
+    if ($root -match '[\\/](Temp|tmp)([\\/]|$)') { return "temp-dir" }
+    if ($root -match '[\\/](tc_soak|tc_soak24)([\\/]|$)') { return "legacy-soak-dir" }
+    $repoNorm = $Repo.TrimEnd('\')
+    if ($root.TrimEnd('\') -ieq $repoNorm) { return "equals-repo" }
+    if ($root.StartsWith($repoNorm + '\', [StringComparison]::OrdinalIgnoreCase)) { return "inside-repo" }
+    return ""
+}
+
+function Get-FreeGB($path) {
+    $q = Split-Path -Qualifier $path
+    if (-not $q) { return [double]-1 }
+    try { return [math]::Round((Get-PSDrive ($q.TrimEnd(':'))).Free / 1GB, 2) } catch { return [double]-1 }
+}
+
+# 把上一段证据整体挪到 history\<run_id>，避免新一段覆盖旧一段的 exit.json 等
+function Archive-PreviousSegment {
+    $runFile = Join-Path $OutRoot "run.json"
+    if (-not (Test-Path -LiteralPath $runFile)) { return $null }
+    $prev = $null
+    try { $prev = Get-Content -LiteralPath $runFile -Raw | ConvertFrom-Json } catch { $prev = $null }
+    $prevId = $null
+    if ($prev) { $prevId = [string]$prev.run_id }
+    if (-not $prevId) { $prevId = "unknown-" + (Get-Date -Format "yyyyMMdd-HHmmss") }
+    $dest = Join-Path (Join-Path $OutRoot "history") $prevId
+    New-Item -ItemType Directory -Force -Path $dest | Out-Null
+    $names = @("run.json", "exit.json", "progress.json", "final.json", "run.csv",
+               "events.jsonl", "precheck.json", "isolation-before.json",
+               "launcher.heartbeat", "observer.heartbeat",
+               "run.stdout.log", "run.stderr.log",
+               "observer.stdout.log", "observer.stderr.log")
+    foreach ($n in $names) {
+        $p = Join-Path $OutRoot $n
+        if (Test-Path -LiteralPath $p) {
+            Move-Item -LiteralPath $p -Destination (Join-Path $dest $n) -Force
+        }
+    }
+    Log "previous segment archived -> $dest"
+    return $dest
 }
 
 $RunId = $RunIdBase + "-" + (Get-Date -Format "yyyyMMdd-HHmmss")
@@ -64,26 +115,31 @@ $Csv = Join-Path $OutRoot "run.csv"
 $Events = Join-Path $OutRoot "events.jsonl"
 
 Log "===== launcher start run_id=$RunId ====="
-Log "repo=$Repo python=$Py minutes=$Minutes kps=$Kps"
+Log "repo=$Repo python=$Py minutes=$Minutes kps=$Kps data_root=$DataRoot out_root=$OutRoot"
+
+if ($ArchiveOnly) {
+    $d = Archive-PreviousSegment
+    if ($d) { exit 0 } else { Log "没有上一段可归档"; exit 0 }
+}
 
 # ---------- 预检 ----------
 $pre = [ordered]@{ run_id = $RunId; ts = (Get-Date -Format "yyyy-MM-ddTHH:mm:ss"); checks = @() }
 $fail = @()
 
-# 磁盘门槛检查数据目录所在盘，而不是写死 C 盘（允许把测试整体迁到其它盘）
-$dataDrive = (Split-Path -Qualifier $DataRoot).TrimEnd(':')
-if (-not $dataDrive) { $dataDrive = "C" }
-$freeGB = [math]::Round((Get-PSDrive $dataDrive).Free / 1GB, 2)
-$diskPass = ($freeGB -ge 2)
-$pre.checks += [ordered]@{ name = "disk_free_gb"; value = $freeGB; drive = $dataDrive; pass = $diskPass; waived = ($AllowLowDisk -and -not $diskPass) }
-if (-not $diskPass -and -not $AllowLowDisk) { $fail += "disk_free_gb=$($dataDrive): $freeGB < 2" }
-if (-not $diskPass -and $AllowLowDisk) { Log "WARNING: ${dataDrive} 盘 ${freeGB}GB < 2GB，按 -AllowLowDisk 豁免（仅限机制验证，不可用于 24h 准入）" }
+$drProblem = Get-DataRootProblem $DataRoot
+$drOk = ($drProblem -eq "")
+$pre.checks += [ordered]@{ name = "dataroot_policy"; value = $DataRoot; problem = $drProblem; pass = $drOk }
+if (-not $drOk) { $fail += "dataroot-invalid($drProblem)" }
 
-# 数据目录必须落在 -DataRoot 下，且 DataRoot 不能是系统临时目录（会被存储感知清理）
-$prefixOk = $DataDir.StartsWith($DataRoot, [StringComparison]::OrdinalIgnoreCase)
-if ($DataRoot -match '[\\/](Temp|tmp)([\\/]|$)') { $prefixOk = $false }
+$freeGB = Get-FreeGB $DataRoot
+$diskPass = ($freeGB -ge 2)
+$pre.checks += [ordered]@{ name = "disk_free_gb"; value = $freeGB; drive = (Split-Path -Qualifier $DataRoot); pass = $diskPass; waived = ($AllowLowDisk -and -not $diskPass) }
+if (-not $diskPass -and -not $AllowLowDisk) { $fail += "disk_free_gb=$freeGB < 2" }
+if (-not $diskPass -and $AllowLowDisk) { Log "WARNING: 数据盘 ${freeGB}GB < 2GB，按 -AllowLowDisk 豁免（仅限机制验证，不可用于 24h 准入）" }
+
+$prefixOk = $DataDir.StartsWith($DataRoot.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)
 $pre.checks += [ordered]@{ name = "datadir_under_root"; value = $DataDir; root = $DataRoot; pass = $prefixOk }
-if (-not $prefixOk) { $fail += "datadir-not-under-dataroot-or-in-temp" }
+if (-not $prefixOk) { $fail += "datadir-not-under-dataroot" }
 
 $forbidden = @("tc_soak", "tc_soak24")
 foreach ($f in $forbidden) {
@@ -94,8 +150,9 @@ foreach ($f in $forbidden) {
 
 $existed = Test-Path -LiteralPath $DataDir
 $pre.checks += [ordered]@{ name = "datadir_new"; value = $DataDir; pass = (-not $existed) }
+if ($existed) { $fail += "datadir-exists" }
 
-# 旧数据隔离快照（只读）
+# 旧数据隔离快照（只读；旧目录可能已被系统清理，缺失也照实记录）
 $snap = [ordered]@{ ts = (Get-Date -Format "yyyy-MM-ddTHH:mm:ss"); dirs = @() }
 foreach ($d in @("tc_soak", "tc_soak24")) {
     $p = Join-Path $env:TEMP $d
@@ -127,18 +184,22 @@ $pre.failures = $fail
 
 if (-not $pre.pass) {
     Log ("PRECHECK FAILED: " + ($fail -join "; "))
-    Write-Heartbeat "precheck-failed" 0 $RunId
+    Write-Heartbeat "precheck-failed" 0 $RunId $freeGB
     if ($SelfCheckOnly) { exit 15 }
     $code = 15
     if ($fail -match "disk_free") { $code = 13 }
+    if ($fail -match "dataroot-invalid") { $code = 14 }
     exit $code
 }
-Log "precheck ok (disk=${freeGB}GB)"
+Log "precheck ok (disk=${freeGB}GB on $(Split-Path -Qualifier $DataRoot))"
 
 if ($SelfCheckOnly) {
     Log "self-check only, not starting anything"
     exit 0
 }
+
+# 新一段开跑前，先把上一段证据归档（避免 exit.json / run.csv 被覆盖）
+Archive-PreviousSegment | Out-Null
 
 # ---------- 起长跑进程 ----------
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
@@ -165,7 +226,8 @@ $proc = Start-Process -FilePath $Py -ArgumentList $argList -WorkingDirectory $Re
 $runJson = [ordered]@{
     run_id = $RunId; target_pid = $proc.Id; launcher_pid = $PID
     start = $t0.ToString("yyyy-MM-ddTHH:mm:ss"); minutes = $Minutes; kps = $Kps
-    data_dir = $DataDir; cmdline = "$Py $($argList -join ' ')"
+    data_dir = $DataDir; data_root = $DataRoot
+    cmdline = "$Py $($argList -join ' ')"
     launcher_parent = (Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction SilentlyContinue).ParentProcessId
     target_parent = (Get-CimInstance Win32_Process -Filter "ProcessId=$($proc.Id)" -ErrorAction SilentlyContinue).ParentProcessId
     host = "TaskScheduler"
@@ -190,32 +252,64 @@ if (-not $SkipObserver) {
     Log "observer pid=$($obs.Id)"
 }
 
-# ---------- 等它结束，同时心跳 ----------
+# ---------- 等它结束，同时心跳（带磁盘余量） ----------
 $lastHb = Get-Date
+$warnedLow = $false
 while (-not $proc.HasExited) {
-    if (((Get-Date) - $lastHb).TotalSeconds -ge 20) {
-        Write-Heartbeat "running" $proc.Id $RunId
+    if (((Get-Date) - $lastHb).TotalSeconds -ge [double]$HeartbeatIntervalSeconds) {
+        $free = Get-FreeGB $DataRoot
+        Write-Heartbeat "running" $proc.Id $RunId $free
+        if ($free -ge 0 -and $free -lt 1 -and -not $warnedLow) {
+            Log "WARNING: 数据盘可用 ${free}GB < 1GB，继续跑但请尽快处理"
+            $warnedLow = $true
+        }
         $lastHb = Get-Date
     }
     Start-Sleep -Milliseconds 700
 }
 $proc.WaitForExit()
-$code = $proc.ExitCode
-$ev = Join-Path $OutRoot "events.jsonl"
-if ($null -eq $code) {
-    # Start-Process + 重定向在 PS 5.1 下常拿不到 ExitCode，等 observer 收尸后读它的记录
-    for ($i = 0; $i -lt 60; $i++) {
-        Start-Sleep -Seconds 1
-        if (Test-Path -LiteralPath $ev) {
-            $hit = Get-Content -LiteralPath $ev | Where-Object { $_ -like '*"event": "EXIT"*' } | Select-Object -Last 1
-            if ($hit) {
-                try { $code = [int](($hit | ConvertFrom-Json).exit_code); break } catch { }
-            }
-        }
-    }
-    Log "ExitCode 取自 observer 记录：$code"
+
+# 退出码双通道：内核 GetExitCodeProcess 优先，observer 的 EXIT 事件做交叉核对
+$probe = @'
+using System;
+using System.Runtime.InteropServices;
+public static class TCExitProbe {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
 }
-if ($null -eq $code) { $code = 1; Log "拿不到退出码，按 1 处理（不可信，需人工看 observer 日志）" }
+'@
+$kernelCode = $null
+try {
+    if (-not ("TCExitProbe" -as [type])) { Add-Type -TypeDefinition $probe -ErrorAction Stop }
+    $codeBox = [uint32]0
+    if ([TCExitProbe]::GetExitCodeProcess($proc.Handle, [ref]$codeBox)) { $kernelCode = [int]$codeBox }
+} catch { Log ("GetExitCodeProcess 失败：" + $_.Exception.Message) }
+
+$obsCode = $null
+$ev = Join-Path $OutRoot "events.jsonl"
+if (Test-Path -LiteralPath $ev) {
+    for ($i = 0; $i -lt 90; $i++) {
+        $hits = Get-Content -LiteralPath $ev -ErrorAction SilentlyContinue |
+            Where-Object { $_ -like '*"event": "EXIT"*' -and $_ -like "*$RunId*" }
+        if ($hits) {
+            $last = $hits | Select-Object -Last 1
+            try { $obsCode = [int](($last | ConvertFrom-Json).exit_code) } catch { }
+            if ($null -ne $obsCode) { break }
+        }
+        Start-Sleep -Seconds 1
+    }
+}
+
+$consistent = $true
+if ($null -ne $kernelCode -and $null -ne $obsCode -and $kernelCode -ne $obsCode) {
+    $consistent = $false
+    Log "退出码不一致：kernel=$kernelCode observer=$obsCode（按 kernel 记，标记 inconsistent）"
+}
+$code = $kernelCode
+$source = "kernel"
+if ($null -eq $code) { $code = $obsCode; $source = "observer" }
+if ($null -eq $code) { $code = 1; $source = "fallback"; $consistent = $false; Log "拿不到退出码，按 1 处理（不可信，需人工看 observer 日志）" }
+
 $t1 = Get-Date
 $dur = ($t1 - $t0).TotalSeconds
 $target = $Minutes * 60
@@ -226,13 +320,17 @@ if (-not $full) { $mapped = 10 }
 if ($code -ne 0 -and $code -ne 10) { $mapped = 11 }
 
 $exit = [ordered]@{
-    run_id = $RunId; target_pid = $proc.Id; exit_code_raw = $code; exit_code_mapped = $mapped
+    run_id = $RunId; target_pid = $proc.Id
+    exit_code_raw = $code; exit_code_kernel = $kernelCode; exit_code_observer = $obsCode
+    exit_code_source = $source; exit_code_consistent = $consistent
+    exit_code_mapped = $mapped
+    data_root = $DataRoot; data_dir = $DataDir
     start = $t0.ToString("yyyy-MM-ddTHH:mm:ss"); end = $t1.ToString("yyyy-MM-ddTHH:mm:ss")
     duration_s = [math]::Round($dur, 1); planned_s = [math]::Round($target, 1)
     reached_full_hours = $full; reached_24h = ($dur -ge 86400 - 60)
 }
 ($exit | ConvertTo-Json -Depth 4) | Set-Content -Path (Join-Path $OutRoot "exit.json") -Encoding utf8
-Log ("soak exited raw=$code mapped=$mapped duration=$([math]::Round($dur,1))s full=$full")
+Log ("soak exited raw=$code source=$source consistent=$consistent mapped=$mapped duration=$([math]::Round($dur,1))s full=$full")
 
 # 收尾：等 observer 收尸（最多 90 秒）
 Start-Sleep -Seconds 3
@@ -246,6 +344,6 @@ if ($obsLeft) {
     if ($obsLeft) { Log "observer 未退出：$($obsLeft.ProcessId -join ',')" } else { Log "observer 已退出" }
 } else { Log "observer 已退出" }
 
-Write-Heartbeat "finished" $proc.Id $RunId
+Write-Heartbeat "finished" $proc.Id $RunId (Get-FreeGB $DataRoot)
 Log "===== launcher end ====="
 exit $mapped
