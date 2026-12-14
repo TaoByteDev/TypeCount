@@ -72,27 +72,40 @@ class TestLauncherStatic(unittest.TestCase):
     def test_heartbeat_has_disk(self):
         self.assertIn("disk_free_gb", self.src)
 
+    def test_launcher_records_campaign(self):
+        """批次标识必须落进 precheck/run/exit/心跳，供 verify 分组。"""
+        self.assertIn("$CampaignId", self.src)
+        for key in ("campaign_id = $CampaignId",):
+            self.assertIn(key, self.src)
+        self.assertGreaterEqual(self.src.count("campaign_id = $CampaignId"), 4)
+
 
 class TestVerify(unittest.TestCase):
     def make_evidence(self, tmp, *, disk_pass=True, waived=False,
                       mapped=0, duration=86400.0, counts=(10, 10, 10),
                       source="kernel", consistent=True, with_exit=True,
-                      history=None):
+                      campaign="camp-a", history=None):
         out = os.path.join(tmp, "evidence")
         os.makedirs(out, exist_ok=True)
         checks = [{"name": "disk_free_gb", "value": 3.75, "pass": disk_pass, "waived": waived},
                   {"name": "dataroot_policy", "value": "D:\\x\\soak-data", "pass": True}]
+        pre = {"run_id": "r-test", "pass": disk_pass or waived, "checks": checks}
+        if campaign:
+            pre["campaign_id"] = campaign
         with open(os.path.join(out, "precheck.json"), "w", encoding="utf-8") as f:
-            json.dump({"run_id": "r-test", "pass": disk_pass or waived, "checks": checks}, f)
+            json.dump(pre, f)
         with open(os.path.join(out, "run.csv"), "w", encoding="utf-8") as f:
             f.write("run_id,wall_ts,mono_elapsed_s,private_mb,workingset_mb,cpu_pct,saved_keys,json_kb,alive\n")
             f.write('r-test,2026-12-15T00:00:00,10.0,1,2,0.1,10,1.0,1\n')
         if with_exit:
+            ex = {"run_id": "r-test", "duration_s": duration,
+                  "exit_code_raw": mapped, "exit_code_mapped": mapped,
+                  "exit_code_kernel": mapped, "exit_code_observer": mapped,
+                  "exit_code_source": source, "exit_code_consistent": consistent}
+            if campaign:
+                ex["campaign_id"] = campaign
             with open(os.path.join(out, "exit.json"), "w", encoding="utf-8") as f:
-                json.dump({"run_id": "r-test", "duration_s": duration,
-                           "exit_code_raw": mapped, "exit_code_mapped": mapped,
-                           "exit_code_kernel": mapped, "exit_code_observer": mapped,
-                           "exit_code_source": source, "exit_code_consistent": consistent}, f)
+                json.dump(ex, f)
         s, sv, t = counts
         with open(os.path.join(out, "final.json"), "w", encoding="utf-8") as f:
             json.dump({"run_id": "r-test", "sent": s, "saved": sv, "total": t}, f)
@@ -100,10 +113,17 @@ class TestVerify(unittest.TestCase):
             for rid, hd in history.items():
                 d = os.path.join(out, "history", rid)
                 os.makedirs(d, exist_ok=True)
+                camp = hd.get("campaign", campaign)
+                hex_ = {"run_id": rid, "duration_s": hd.get("duration", 0.0),
+                        "exit_code_mapped": hd.get("mapped", 0),
+                        "exit_code_kernel": hd.get("mapped", 0),
+                        "exit_code_observer": hd.get("mapped", 0),
+                        "exit_code_source": hd.get("source", "kernel"),
+                        "exit_code_consistent": hd.get("consistent", True)}
+                if camp:
+                    hex_["campaign_id"] = camp
                 with open(os.path.join(d, "exit.json"), "w", encoding="utf-8") as f:
-                    json.dump({"run_id": rid, "duration_s": hd[0], "exit_code_mapped": hd[1],
-                               "exit_code_kernel": hd[1], "exit_code_observer": hd[1],
-                               "exit_code_source": "kernel", "exit_code_consistent": True}, f)
+                    json.dump(hex_, f)
                 with open(os.path.join(d, "final.json"), "w", encoding="utf-8") as f:
                     json.dump({"run_id": rid, "sent": 5, "saved": 5, "total": 5}, f)
                 with open(os.path.join(d, "run.csv"), "w", encoding="utf-8") as f:
@@ -120,7 +140,8 @@ class TestVerify(unittest.TestCase):
     def test_good_run_passes(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH_ROOT) as tmp:
             out = self.make_evidence(tmp)
-            rc, rep = self.run_verify(out, "--planned-seconds", "86400")
+            rc, rep = self.run_verify(out, "--planned-seconds", "86400",
+                                      "--campaign-id", "camp-a")
             self.assertEqual(rep["verdict"], "PASS", rep)
             self.assertEqual(rc, 0)
 
@@ -128,37 +149,113 @@ class TestVerify(unittest.TestCase):
         """问题二：waived 不得当通过。"""
         with tempfile.TemporaryDirectory(dir=SCRATCH_ROOT) as tmp:
             out = self.make_evidence(tmp, disk_pass=False, waived=True)
-            rc, rep = self.run_verify(out, "--planned-seconds", "86400")
+            rc, rep = self.run_verify(out, "--planned-seconds", "86400",
+                                      "--campaign-id", "camp-a")
             self.assertEqual(rep["verdict"], "FAIL", rep)
             self.assertNotEqual(rc, 0)
             self.assertTrue(any("waived" in n for n in rep["notes"]), rep["notes"])
 
     def test_missing_exit_is_fail(self):
-        """问题三：没有退出码不能 PASS。"""
+        """没有退出码不能 PASS。"""
         with tempfile.TemporaryDirectory(dir=SCRATCH_ROOT) as tmp:
             out = self.make_evidence(tmp, with_exit=False)
-            rc, rep = self.run_verify(out, "--planned-seconds", "86400")
+            rc, rep = self.run_verify(out, "--planned-seconds", "86400",
+                                      "--campaign-id", "camp-a")
             self.assertEqual(rep["verdict"], "FAIL", rep)
 
     def test_bad_exit_code_is_fail(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH_ROOT) as tmp:
             out = self.make_evidence(tmp, mapped=11)
-            rc, rep = self.run_verify(out, "--planned-seconds", "86400")
+            rc, rep = self.run_verify(out, "--planned-seconds", "86400",
+                                      "--campaign-id", "camp-a")
             self.assertEqual(rep["verdict"], "FAIL", rep)
 
     def test_fallback_exit_code_is_fail(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH_ROOT) as tmp:
             out = self.make_evidence(tmp, source="fallback", consistent=False)
-            rc, rep = self.run_verify(out, "--planned-seconds", "86400")
+            rc, rep = self.run_verify(out, "--planned-seconds", "86400",
+                                      "--campaign-id", "camp-a")
             self.assertEqual(rep["verdict"], "FAIL", rep)
 
     def test_restarted_run_is_conditional(self):
+        """同批次两段、都干净 → 只给 CONDITIONAL，不给 PASS。"""
         with tempfile.TemporaryDirectory(dir=SCRATCH_ROOT) as tmp:
             out = self.make_evidence(tmp, duration=43200.0, counts=(5, 5, 5),
-                                     history={"r-old": (43200.0, 0)})
-            rc, rep = self.run_verify(out, "--planned-seconds", "86400")
+                                     history={"r-old": {"duration": 43200.0, "mapped": 0,
+                                                        "campaign": "camp-a"}})
+            rc, rep = self.run_verify(out, "--planned-seconds", "86400",
+                                      "--campaign-id", "camp-a")
             self.assertEqual(rep["verdict"], "CONDITIONAL", rep)
+            self.assertEqual(rep["actual_seconds"], 86400.0, rep)
+            self.assertEqual(rep["run_segments"], 2, rep)
             self.assertNotEqual(rc, 0)
+
+    # ---- 本轮新增：campaign 分组 ----
+    def test_old_campaign_history_not_counted(self):
+        """历史旧测试不得计入本次时长。"""
+        with tempfile.TemporaryDirectory(dir=SCRATCH_ROOT) as tmp:
+            out = self.make_evidence(tmp, duration=100.0, counts=(1, 1, 1),
+                                     history={"r-yesterday": {"duration": 86400.0,
+                                                              "campaign": "camp-old"}})
+            rc, rep = self.run_verify(out, "--planned-seconds", "86400",
+                                      "--campaign-id", "camp-a")
+            self.assertEqual(rep["verdict"], "FAIL", rep)
+            self.assertEqual(rep["actual_seconds"], 100.0, rep)
+            self.assertEqual(len(rep["segments_ignored"]), 1, rep)
+            self.assertEqual(rep["segments_ignored"][0]["campaign_id"], "camp-old")
+
+    def test_history_cannot_fill_24h(self):
+        """历史旧记录不能帮当前测试凑够 24 小时。"""
+        with tempfile.TemporaryDirectory(dir=SCRATCH_ROOT) as tmp:
+            out = self.make_evidence(tmp, duration=3600.0, counts=(1, 1, 1),
+                                     history={"r-yesterday": {"duration": 82800.0,
+                                                              "campaign": "camp-old"}})
+            rc, rep = self.run_verify(out, "--planned-seconds", "86400",
+                                      "--campaign-id", "camp-a")
+            self.assertEqual(rep["verdict"], "FAIL", rep)
+            self.assertEqual(rep["actual_seconds"], 3600.0, rep)
+            self.assertFalse(rep["reached_planned"], rep)
+
+    def test_earlier_segment_bad_exit_is_fail(self):
+        """前段退出码异常 → 最终 FAIL，不能只看最后一段。"""
+        with tempfile.TemporaryDirectory(dir=SCRATCH_ROOT) as tmp:
+            out = self.make_evidence(tmp, duration=43200.0, counts=(5, 5, 5),
+                                     history={"r-prev": {"duration": 43200.0, "mapped": 11,
+                                                         "campaign": "camp-a"}})
+            rc, rep = self.run_verify(out, "--planned-seconds", "86400",
+                                      "--campaign-id", "camp-a")
+            self.assertEqual(rep["verdict"], "FAIL", rep)
+            self.assertFalse(rep["exit_gate_pass"], rep)
+            self.assertTrue(any("r-prev" in n for n in rep["notes"]), rep["notes"])
+
+    def test_earlier_segment_fallback_is_fail(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH_ROOT) as tmp:
+            out = self.make_evidence(tmp, duration=43200.0, counts=(5, 5, 5),
+                                     history={"r-prev": {"duration": 43200.0, "mapped": 0,
+                                                         "source": "fallback",
+                                                         "consistent": False,
+                                                         "campaign": "camp-a"}})
+            rc, rep = self.run_verify(out, "--planned-seconds", "86400",
+                                      "--campaign-id", "camp-a")
+            self.assertEqual(rep["verdict"], "FAIL", rep)
+
+    def test_missing_campaign_id_is_fail(self):
+        """缺失 campaign_id 不得误判 PASS（不给参数 / 记录里也没有）。"""
+        with tempfile.TemporaryDirectory(dir=SCRATCH_ROOT) as tmp:
+            out = self.make_evidence(tmp, campaign="")
+            rc, rep = self.run_verify(out, "--planned-seconds", "86400")
+            self.assertEqual(rep["verdict"], "FAIL", rep)
+            self.assertTrue(any("campaign_id" in n for n in rep["notes"]), rep["notes"])
+
+    def test_segments_without_campaign_ignored(self):
+        """CLI 指定批次，但分段记录没有批次 → 不累计、判 FAIL。"""
+        with tempfile.TemporaryDirectory(dir=SCRATCH_ROOT) as tmp:
+            out = self.make_evidence(tmp, campaign="", counts=(1, 1, 1))
+            rc, rep = self.run_verify(out, "--planned-seconds", "86400",
+                                      "--campaign-id", "camp-a")
+            self.assertEqual(rep["verdict"], "FAIL", rep)
+            self.assertEqual(rep["actual_seconds"], 0.0, rep)
+            self.assertEqual(rep["segments_ignored"][0]["reason"], "campaign-missing")
 
 
 class TestLauncherRuntime(unittest.TestCase):

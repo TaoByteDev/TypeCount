@@ -68,3 +68,47 @@
 2. **`LogonType=Interactive`**：注销/关机后任务被终止，长跑随之结束。要"未登录也跑"必须改存密码的 `Password` 登录类型，属权限变更，需用户拍板；本轮不改。
 3. **D 盘余量 3.75 GB**：够跑，但没有冗余。若期间有其他写入吃满 D，`Store.save` 会失败（v1.4.2 已改成返回 False 而非崩溃），但采样会中断。
 4. 旧版 `launcher.ps1` 生成的 `mono_elapsed_s` 为负（`Get-Date -UFormat %s` 是本地时区基准），第一轮已存在的该段数据保持原样不修；新版用 `[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()`。
+
+## 六、v1.4.3 复审追加修复（campaign 分组 + 逐段退出码）
+
+复审指出两个验收问题，均已修。
+
+### 6.1 历史段无条件累计（已修）
+
+修复前：`verify.py` 的 `collect_segments` 把 `history/` 下所有子目录都当成"本次测试"的段，时长直接累加。
+后果：以前跑的短测/旧批次会把本次 24h 凑满。
+
+修复：
+- `launcher.ps1` 新增 `-CampaignId`（默认 = `-RunIdBase`），写入 `precheck.json`、`run.json`、`exit.json`、`launcher.heartbeat`；watchdog 拉起的重启段沿用同一任务参数 → 同批次自动归组。
+- `verify.py` 新增 `--campaign-id`；不给就从当前段的 exit/run/precheck 里取；两处都取不到直接 **FAIL**（不再退化成"全部累计"）。
+- 只把 `campaign_id` 等于目标批次的分段计入时长、采样、缺口、计数；其余进 `segments_ignored`（带 `reason=campaign-missing / other-campaign`），只作参考。
+
+### 6.2 只检查最后一段退出码（已修）
+
+修复前：`v2` 只对 `final_seg` 做退出码判断，前段 mapped=11 也可能 PASS。
+
+修复：遍历本批次每一段，逐段检查 `exit.json` 是否存在、`exit_code_mapped == --expect-exit`、`exit_code_consistent != false`、`exit_code_source != fallback` 且来源合法。
+任一段不合格 → `segment_bad` 非空 → `exit_gate_pass=false` → **FAIL**，notes 里逐段列出问题。
+
+### 6.3 回归测试（真实执行，23 条全过）
+
+`python tests/soak_r2/test_harness.py` → **23 tests OK**。本轮新增/覆盖：
+
+| 用例 | 断言 |
+| --- | --- |
+| `test_old_campaign_history_not_counted` | 旧批次 86400 s 不计入，`actual_seconds=100`，FAIL |
+| `test_history_cannot_fill_24h` | 当前 3600 s + 旧批次 82800 s → 仍 FAIL，`reached_planned=false` |
+| `test_restarted_run_is_conditional` | 同批次两段各 43200 s → 累计 86400，但只给 CONDITIONAL |
+| `test_earlier_segment_bad_exit_is_fail` | 前段 mapped=11、后段 0 → FAIL，notes 点名该段 |
+| `test_earlier_segment_fallback_is_fail` | 前段来源 fallback + 不一致 → FAIL |
+| `test_missing_campaign_id_is_fail` | 记录里没有 campaign、CLI 也不给 → FAIL 并提示 |
+| `test_segments_without_campaign_ignored` | CLI 给了批次但段记录没有 → 不累计，`actual_seconds=0`，FAIL |
+| `test_launcher_records_campaign` | `campaign_id` 至少写入 4 处（precheck/run/exit/心跳） |
+
+另：实跑 `launcher.ps1 -CampaignId camp-probe -SelfCheckOnly`，`precheck.json` 与 `launcher.heartbeat` 均含 `campaign_id`；唯一失败项是 `stale-soak-test-running`（第一轮正在跑），符合预期。
+
+### 6.4 仍未做
+
+- 未启动第二轮测试；未改 `D:\TypeCountSoak\*`；未改生产代码。
+- 计划任务参数尚未加 `-CampaignId`（创建/修改任务需另行批准）；不加也能工作，默认取 `-RunIdBase`。
+- 正在跑的第一轮证据里没有 `campaign_id`，用新版 verify 核对它时需要显式传 `--campaign-id r2-real`，否则会因缺批次判 FAIL（这是刻意的保守行为）。

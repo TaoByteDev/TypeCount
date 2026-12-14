@@ -26,6 +26,7 @@ param(
     [double]$Kps = 5,
     [string]$OutRoot = "",
     [string]$DataRoot = "",
+    [string]$CampaignId = "",
     [switch]$SkipObserver,
     [switch]$SelfCheckOnly,
     [switch]$ArchiveOnly,
@@ -42,6 +43,8 @@ if (-not $OutRoot) { $OutRoot = Join-Path $Repo "docs\soak-r2" }
 # 默认数据根：与仓库同级（仓库在 D:\TypeCountSoak\repo 时就是 D:\TypeCountSoak\soak-data）
 # 不放 %TEMP%：系统存储感知会在低磁盘时清理临时目录，长跑数据会被清掉。
 if (-not $DataRoot) { $DataRoot = Join-Path (Split-Path -Parent $Repo) "soak-data" }
+# 测试批次标识：同一批次的所有分段（含 watchdog 拉起的重启段）共用，供 verify 分组
+if (-not $CampaignId) { $CampaignId = $RunIdBase }
 
 New-Item -ItemType Directory -Force -Path $OutRoot | Out-Null
 $LogPath = Join-Path $OutRoot "launcher.log"
@@ -58,6 +61,7 @@ function Write-Heartbeat($stage, $pid_, $runId, $freeGB) {
         ts = (Get-Date -Format "yyyy-MM-ddTHH:mm:ss")
         epoch = [int][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
         pid = $PID; stage = $stage; target_pid = $pid_; run_id = $runId
+        campaign_id = $CampaignId
         data_root = $DataRoot; disk_free_gb = $freeGB
     }
     $tmp = "$Heartbeat.tmp"
@@ -123,7 +127,7 @@ if ($ArchiveOnly) {
 }
 
 # ---------- 预检 ----------
-$pre = [ordered]@{ run_id = $RunId; ts = (Get-Date -Format "yyyy-MM-ddTHH:mm:ss"); checks = @() }
+$pre = [ordered]@{ run_id = $RunId; campaign_id = $CampaignId; ts = (Get-Date -Format "yyyy-MM-ddTHH:mm:ss"); checks = @() }
 $fail = @()
 
 $drProblem = Get-DataRootProblem $DataRoot
@@ -224,7 +228,7 @@ $proc = Start-Process -FilePath $Py -ArgumentList $argList -WorkingDirectory $Re
     -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
 
 $runJson = [ordered]@{
-    run_id = $RunId; target_pid = $proc.Id; launcher_pid = $PID
+    run_id = $RunId; campaign_id = $CampaignId; target_pid = $proc.Id; launcher_pid = $PID
     start = $t0.ToString("yyyy-MM-ddTHH:mm:ss"); minutes = $Minutes; kps = $Kps
     data_dir = $DataDir; data_root = $DataRoot
     cmdline = "$Py $($argList -join ' ')"
@@ -320,7 +324,7 @@ if (-not $full) { $mapped = 10 }
 if ($code -ne 0 -and $code -ne 10) { $mapped = 11 }
 
 $exit = [ordered]@{
-    run_id = $RunId; target_pid = $proc.Id
+    run_id = $RunId; campaign_id = $CampaignId; target_pid = $proc.Id
     exit_code_raw = $code; exit_code_kernel = $kernelCode; exit_code_observer = $obsCode
     exit_code_source = $source; exit_code_consistent = $consistent
     exit_code_mapped = $mapped
