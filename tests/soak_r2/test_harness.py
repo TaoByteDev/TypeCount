@@ -101,7 +101,10 @@ class TestVerify(unittest.TestCase):
             ex = {"run_id": "r-test", "duration_s": duration,
                   "exit_code_raw": mapped, "exit_code_mapped": mapped,
                   "exit_code_kernel": mapped, "exit_code_observer": mapped,
-                  "exit_code_source": source, "exit_code_consistent": consistent}
+                  "exit_code_source": source}
+            # consistent="MISSING" 表示整条键缺失；None 表示 null；字符串照写
+            if consistent != "MISSING":
+                ex["exit_code_consistent"] = consistent
             if campaign:
                 ex["campaign_id"] = campaign
             with open(os.path.join(out, "exit.json"), "w", encoding="utf-8") as f:
@@ -256,6 +259,55 @@ class TestVerify(unittest.TestCase):
             self.assertEqual(rep["verdict"], "FAIL", rep)
             self.assertEqual(rep["actual_seconds"], 0.0, rep)
             self.assertEqual(rep["segments_ignored"][0]["reason"], "campaign-missing")
+
+    # ---- 第三次审查：exit_code_consistent 必须明确为布尔 true ----
+    def test_consistent_missing_is_fail(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH_ROOT) as tmp:
+            out = self.make_evidence(tmp, consistent="MISSING")
+            rc, rep = self.run_verify(out, "--planned-seconds", "86400",
+                                      "--campaign-id", "camp-a")
+            self.assertEqual(rep["verdict"], "FAIL", rep)
+            self.assertFalse(rep["exit_gate_pass"], rep)
+            self.assertTrue(any("consistent" in p for p in rep["segments"][0]["problems"]),
+                            rep["segments"][0])
+
+    def test_consistent_null_is_fail(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH_ROOT) as tmp:
+            out = self.make_evidence(tmp, consistent=None)
+            rc, rep = self.run_verify(out, "--planned-seconds", "86400",
+                                      "--campaign-id", "camp-a")
+            self.assertEqual(rep["verdict"], "FAIL", rep)
+            self.assertFalse(rep["exit_gate_pass"], rep)
+
+    def test_consistent_string_true_is_fail(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH_ROOT) as tmp:
+            out = self.make_evidence(tmp, consistent="true")
+            rc, rep = self.run_verify(out, "--planned-seconds", "86400",
+                                      "--campaign-id", "camp-a")
+            self.assertEqual(rep["verdict"], "FAIL", rep)
+            self.assertFalse(rep["exit_gate_pass"], rep)
+            self.assertTrue(any("consistent" in p for p in rep["segments"][0]["problems"]),
+                            rep["segments"][0])
+
+    def test_consistent_bool_true_passes(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH_ROOT) as tmp:
+            out = self.make_evidence(tmp, consistent=True)
+            rc, rep = self.run_verify(out, "--planned-seconds", "86400",
+                                      "--campaign-id", "camp-a")
+            self.assertEqual(rep["verdict"], "PASS", rep)
+            self.assertTrue(rep["exit_gate_pass"], rep)
+            self.assertEqual(rep["segments"][0]["problems"], [], rep["segments"][0])
+
+    def test_history_segment_consistent_string_true_is_fail(self):
+        """历史段（本批次内）一致性写成字符串也要拦住。"""
+        with tempfile.TemporaryDirectory(dir=SCRATCH_ROOT) as tmp:
+            out = self.make_evidence(tmp, duration=43200.0, counts=(5, 5, 5),
+                                     history={"r-prev": {"duration": 43200.0, "mapped": 0,
+                                                         "consistent": "true",
+                                                         "campaign": "camp-a"}})
+            rc, rep = self.run_verify(out, "--planned-seconds", "86400",
+                                      "--campaign-id", "camp-a")
+            self.assertEqual(rep["verdict"], "FAIL", rep)
 
 
 class TestLauncherRuntime(unittest.TestCase):

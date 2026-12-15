@@ -112,3 +112,30 @@
 - 未启动第二轮测试；未改 `D:\TypeCountSoak\*`；未改生产代码。
 - 计划任务参数尚未加 `-CampaignId`（创建/修改任务需另行批准）；不加也能工作，默认取 `-RunIdBase`。
 - 正在跑的第一轮证据里没有 `campaign_id`，用新版 verify 核对它时需要显式传 `--campaign-id r2-real`，否则会因缺批次判 FAIL（这是刻意的保守行为）。
+
+## 七、v1.4.3 第三次审查修复（exit_code_consistent 严格布尔）
+
+复审指出：`if consistent is False:` 只在字段明确为 false 时报警，字段缺失、`null`、字符串 `"true"` 都能混过去。
+
+修复（`verify.py`）：
+
+```python
+consistent_ok = isinstance(consistent, bool) and consistent is True
+if not consistent_ok:
+    seg_problems.append("exit-code-consistent-not-true(%s)" % json.dumps(consistent))
+```
+
+只认 JSON 布尔 `true`。缺失 / `null` / `false` / `"true"` / `1` 等一律让该段进 `segment_bad` → `exit_gate_pass=false` → FAIL，notes 里带上实际值。
+
+新增回归（5 条，真实执行）：
+
+| 用例 | 断言 |
+| --- | --- |
+| `test_consistent_missing_is_fail` | 整条键缺失 → FAIL，problems 含 consistent |
+| `test_consistent_null_is_fail` | `null` → FAIL |
+| `test_consistent_string_true_is_fail` | 字符串 `"true"` → FAIL |
+| `test_consistent_bool_true_passes` | 布尔 true → PASS，problems 为空 |
+| `test_history_segment_consistent_string_true_is_fail` | 历史段（同批次）写成字符串也拦住 |
+
+全量：`python tests/soak_r2/test_harness.py` → **28 tests OK**（6.6 s）。
+本轮只改 `verify.py` 与 `tests/soak_r2/test_harness.py`，未动 `launcher.ps1`、`watchdog.ps1`、生产代码和任何长跑数据。

@@ -10,6 +10,9 @@ v3 修订（第二次独立审查）：
  2 逐段校验退出码：本批次任意一段异常/缺失/不一致/来源 fallback 都不判 PASS；
  3 缺 campaign_id 直接 FAIL，不允许默默把全部历史累计进来。
 
+v4 修订（第三次审查）：
+ exit_code_consistent 必须是明确的布尔 true；缺失、null、false、"true" 之类一律判该段不合格。
+
 用法：
   python tests/soak_r2/verify.py --out docs/soak-r2 --planned-seconds 86400 \
       --campaign-id r2-real
@@ -157,6 +160,8 @@ def main():
 
         mapped = ex.get("exit_code_mapped") if ex else None
         consistent = ex.get("exit_code_consistent") if ex else None
+        # 一致性必须是明确的布尔 true：缺失 / null / false / "true" 等字符串一律不算通过
+        consistent_ok = isinstance(consistent, bool) and consistent is True
         source = ex.get("exit_code_source") if ex else None
         seg_problems = []
         if ex is None:
@@ -164,8 +169,8 @@ def main():
         else:
             if mapped != args.expect_exit:
                 seg_problems.append("mapped=%s(expected %s)" % (mapped, args.expect_exit))
-            if consistent is False:
-                seg_problems.append("exit-code-inconsistent")
+            if not consistent_ok:
+                seg_problems.append("exit-code-consistent-not-true(%s)" % json.dumps(consistent))
             if source == "fallback":
                 seg_problems.append("exit-code-fallback")
             if source not in ("kernel", "observer", "fallback"):
