@@ -210,6 +210,42 @@ def case_soak_dir_isolated():
           "build设置=%s soak_test支持=%s" % (build_ok, test_ok))
 
 
+def case_release_docs():
+    """v1.4.7 发行准备：普通用户文档齐全 + 发行脚本不写死版本号。"""
+    want = ["README.md", os.path.join("docs", "INSTALL.md"),
+            os.path.join("docs", "UNINSTALL.md"), os.path.join("docs", "UPGRADE.md"),
+            os.path.join("docs", "RELEASE_CHECKLIST.md"),
+            os.path.join("docs", "RELEASE_NOTES_DRAFT.md")]
+    missing = [p for p in want
+               if not (os.path.isfile(os.path.join(ROOT, p))
+                       and os.path.getsize(os.path.join(ROOT, p)) > 800)]
+    check("release-docs-exist", not missing, "缺/太短=%s" % missing)
+
+    readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
+    head = "\n".join(readme.splitlines()[:60])
+    check("readme-user-first",
+          ("TypeCount_Setup.exe" in head) and ("pip install" not in head)
+          and ("git clone" not in head),
+          "前 60 行含安装包名=%s 无 git/pip 前置=%s"
+          % ("TypeCount_Setup.exe" in head,
+             ("pip install" not in head) and ("git clone" not in head)))
+
+    chk = open(os.path.join(ROOT, "docs", "RELEASE_CHECKLIST.md"),
+               encoding="utf-8").read()
+    check("checklist-separates-stages",
+          ("构建成功不等于安装验证成功" in chk) and ("模拟测试不等于真机测试" in chk),
+          "两条边界说明都在=%s" % (("构建成功不等于安装验证成功" in chk)
+                                  and ("模拟测试不等于真机测试" in chk)))
+
+    v = text(VERIFY)
+    check("verify-report-version-not-hardcoded",
+          ("安装测试-v1.4.1" not in v) and ('安装测试-v" + $ver' in v),
+          "写死=%s 读版本=%s" % ("安装测试-v1.4.1" in v, '安装测试-v" + $ver' in v))
+
+    raw = read(VERIFY)
+    check("verify-bom", raw.startswith(b"\xef\xbb\xbf"), "前 3 字节=%s" % raw[:3].hex())
+
+
 def main():
     case_build_bom()
     case_build_tests_gate()
@@ -223,6 +259,7 @@ def main():
     case_verify_args_not_pre_quoted()
     case_quote_arg_keeps_dir_form()
     case_soak_dir_isolated()
+    case_release_docs()
 
     failed = [n for n, ok in RESULTS if not ok]
     print("\n共 %d 条，失败 %d 条" % (len(RESULTS), len(failed)))

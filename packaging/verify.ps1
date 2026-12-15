@@ -1,4 +1,4 @@
-# TypeCount 安装包验证脚本（候选版）
+﻿# TypeCount 安装包验证脚本（候选版）
 # 全程不注入键盘、不碰 8 小时长跑（pid 47108）的数据目录，只用 TYPECOUNT_DIR 隔离。
 # 用法：pwsh -NoProfile -ExecutionPolicy Bypass -File packaging\verify.ps1
 
@@ -7,7 +7,10 @@ $PSNativeCommandUseErrorActionPreference = $false   # icacls 非零退出不该�
 $root = Split-Path -Parent $PSScriptRoot
 $setup = Join-Path $root "dist-installer\TypeCount_Setup.exe"
 $work = Join-Path $root "build_test"
-$report = Join-Path $root ("docs\安装测试-v1.4.1-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".txt")
+# v1.4.7 发行准备：报告名跟真实版本走，不再写死 v1.4.1（避免版本记录混乱）
+$src = Get-Content (Join-Path $root "typecount.py") -Raw -Encoding utf8
+if ($src -match '(?m)^VERSION = "([^"]+)"') { $ver = $Matches[1] } else { throw "读不到 VERSION（typecount.py）" }
+$report = Join-Path $root ("docs\安装测试-v" + $ver + "-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".txt")
 
 $script:results = @()
 function Say($msg) { Write-Host $msg; Add-Content -Path $report -Value $msg -Encoding utf8 }
