@@ -239,29 +239,104 @@ begin
 end;
 
 { ---------------- 卸载删数据 ----------------
-  /DATADIR=<path> 只是为了自动化测试能在一个临时目录里验证"删除数据"分支而存在的
-  测试钩子，正常卸载不会用到它。收紧后的规则（任一条不满足就「什么都不删」）：
-    1. 只在静默卸载时生效；
-    2. 路径做规范化（去首尾空格、/ 转 \、去尾部反斜杠）后必须是绝对路径；
-    3. 必须严格位于 %TEMP% 之内，且不能是 %TEMP% 本身；
-    4. 不允许出现 .. 段（归一化后的路径里也不许）；
-    5. 最后一级目录名必须以 tc_ 开头（测试专用前缀，挡掉随便指向别的临时目录）；
-    6. 从 %TEMP% 往下每一级（含目标本身）都不能是重解析点（目录联接/符号链接），
-       否则 DelTree 会顺着联接删到外面去；
-    7. 任何拒绝分支都只记日志，绝不回退去删默认数据目录。 }
+  /DATADIR=<path> 只是自动化测试用的钩子，正常卸载不会传它。规则（任一条不满足就
+  「什么都不删」并记日志，绝不回退去删默认数据目录）：
 
-function NormalizePath(const S: String): String;
+    1. 只在静默卸载时生效；
+    2. 先做可靠规范化（CanonicalizePath）：只接受 "X:\..." 本机绝对路径，UNC、
+       \\?\ 设备路径、相对路径一律拒绝；'/' 归一成 '\'；折叠重复分隔符；'.' 段丢弃；
+       '..' 段直接拒绝；每一段用父目录枚举对齐成真实长名，所以大小写不同、8.3 短名
+       写法都会先解析到同一个真实路径再比较，不靠原始字符串前缀判断；
+    3. 必须严格位于 %TEMP% 之内且不是 %TEMP% 本身（用规范化后的路径逐段比）；
+    4. 最后一级目录名必须是 tc_ 前缀（测试专用）；
+    5. 祖先链检查从卷根开始一级一级查到目标本身，包含卷根、%TEMP% 自身及其所有上级，
+       不是只看 %TEMP% 以下的子路径；
+    6. 目标目录内部（限深度和条目数）不允许出现重解析点，枚举不了也按「不安全」处理；
+    7. 正常卸载（不传 /DATADIR）检查的是数据目录自己那条真实路径链，起点是该路径的
+       卷根，不会拿 %TEMP% 去和它对；
+    8. 所有「无法确认」的情况一律拒绝删除。 }
+
 var
-  I: Integer;
-  R: String;
+  ScanBudget: Integer;
+
+{ 只认 "X:\..."：盘符 + 冒号 + 反斜杠 }
+function IsDriveAbs(const P: String): Boolean;
+var
+  C: Char;
 begin
-  R := Trim(S);
-  for I := 1 to Length(R) do
+  Result := False;
+  if Length(P) < 3 then Exit;
+  if P[2] <> ':' then Exit;
+  if P[3] <> '\' then Exit;
+  C := P[1];
+  Result := ((C >= 'A') and (C <= 'Z')) or ((C >= 'a') and (C <= 'z'));
+end;
+
+{ 把原始输入规范化成一条可比较的真实路径。
+  成功返回 True；出现 UNC / 设备路径 / 相对路径 / '..' 段就返回 False（上层一律拒绝）。 }
+function CanonicalizePath(const InPath: String; var OutPath: String): Boolean;
+var
+  S, Drive, Rest, Comp, Cur: String;
+  I, J: Integer;
+  FR: TFindRec;
+  Found: Boolean;
+begin
+  Result := False;
+  OutPath := '';
+  S := Trim(InPath);
+  if S = '' then Exit;
+  for I := 1 to Length(S) do
+    if S[I] = '/' then
+      S[I] := '\';
+  { UNC（\\server\share）和 \\?\ 设备路径：无法用 FindFirst 逐级校验祖先，直接拒绝 }
+  if Copy(S, 1, 2) = '\\' then Exit;
+  if not IsDriveAbs(S) then Exit;
+
+  Drive := Uppercase(Copy(S, 1, 1)) + ':\';
+  Rest := Copy(S, 4, Length(S));
+  Cur := Drive;
+  I := 1;
+  while I <= Length(Rest) + 1 do
   begin
-    if R[I] = '/' then
-      R[I] := '\';
+    J := I;
+    while (J <= Length(Rest)) and (Rest[J] <> '\') do
+      J := J + 1;
+    Comp := Copy(Rest, I, J - I);
+    I := J + 1;
+    if Comp = '..' then
+    begin
+      { 不做事后消解：消解后语义仍可能被联接改写，直接拒绝 }
+      OutPath := '';
+      Exit;
+    end;
+    if (Comp <> '') and (Comp <> '.') then
+    begin
+      { 用父目录枚举把这一段换成真实长名：大小写、8.3 短名别名都对齐到同一个目录 }
+      Found := False;
+      if FindFirst(Cur + '*', FR) then
+      begin
+        try
+          repeat
+            if (CompareText(FR.Name, Comp) = 0) or
+               ((FR.AlternateName <> '') and (CompareText(FR.AlternateName, Comp) = 0)) then
+            begin
+              Comp := FR.Name;
+              Found := True;
+            end;
+          until Found or (not FindNext(FR));
+        finally
+          FindClose(FR);
+        end;
+      end;
+      Cur := Cur + Comp + '\';
+    end;
   end;
-  Result := R;
+
+  { 去掉末尾分隔符，卷根除外 }
+  if Length(Cur) > 3 then
+    Cur := Copy(Cur, 1, Length(Cur) - 1);
+  OutPath := Cur;
+  Result := True;
 end;
 
 { [Code] 里没有 GetFileAttributes，用 FindFirst 读属性位：
@@ -281,19 +356,33 @@ begin
   end;
 end;
 
-{ 有任一段是重解析点就返回 True }
-function HasReparsePoint(const Root, Full: String): Boolean;
+{ 从卷根开始逐级检查整条链，任何一级（含卷根、含目标本身）是重解析点就返回 True。
+  「路径里有哪一级不存在」也算无法确认，返回 True（上层据此拒绝删除）。 }
+function ChainHasReparse(const Canon: String): Boolean;
 var
-  I: Integer;
+  I, L: Integer;
   Prefix: String;
 begin
+  Result := True;
+  if not IsDriveAbs(Canon) then Exit;
+
+  Prefix := Copy(Canon, 1, 3);
+  if not DirExists(Prefix) then Exit;
+  if IsReparsePoint(Prefix) then Exit;
+
   Result := False;
-  I := Length(Root) + 1;
-  while I <= Length(Full) do
+  L := Length(Canon);
+  I := 4;
+  while I <= L do
   begin
-    if Full[I] = '\' then
+    if Canon[I] = '\' then
     begin
-      Prefix := Copy(Full, 1, I - 1);
+      Prefix := Copy(Canon, 1, I - 1);
+      if not DirExists(Prefix) then
+      begin
+        Result := True;
+        Exit;
+      end;
       if IsReparsePoint(Prefix) then
       begin
         Result := True;
@@ -302,14 +391,122 @@ begin
     end;
     I := I + 1;
   end;
-  if IsReparsePoint(Full) then
+
+  if not DirExists(Canon) then
+  begin
     Result := True;
+    Exit;
+  end;
+  if IsReparsePoint(Canon) then
+    Result := True;
+end;
+
+{ 递归扫目标目录内部有没有重解析点。返回 True = 不安全（含枚举失败、超预算）。
+  枚举失败一律按不安全处理：打不开就说明无法确认里面是什么。 }
+function ScanTree(const Dir: String; Depth: Integer): Boolean;
+var
+  FR: TFindRec;
+  Child: String;
+  Bad: Boolean;
+begin
+  Result := True;
+  if Depth <= 0 then Exit;
+  if not FindFirst(Dir + '\*', FR) then Exit;
+
+  Bad := False;
+  try
+    repeat
+      ScanBudget := ScanBudget - 1;
+      if ScanBudget < 0 then
+      begin
+        Bad := True;
+      end
+      else if (FR.Name <> '.') and (FR.Name <> '..') then
+      begin
+        if (FR.Attributes and $400) <> 0 then
+          Bad := True
+        else if ((FR.Attributes and $10) <> 0) and (Depth > 1) then
+        begin
+          Child := Dir + '\' + FR.Name;
+          if ScanTree(Child, Depth - 1) then
+            Bad := True;
+        end;
+      end;
+    until Bad or (not FindNext(FR));
+  finally
+    FindClose(FR);
+  end;
+  Result := Bad;
+end;
+
+{ 纯粹的安全判定：输入候选路径与 %TEMP%，返回可删的规范化路径；拒绝时返回 '' 并给出原因 }
+function ValidateDataDirCandidate(const Cand, TempRootRaw: String; var Reason: String): String;
+var
+  P, T, Leaf: String;
+  I: Integer;
+begin
+  Result := '';
+  Reason := '';
+
+  if not CanonicalizePath(Cand, P) then
+  begin
+    Reason := '路径不是可安全判定的本机绝对路径（UNC/设备路径/相对路径/含 .. 段）';
+    Exit;
+  end;
+  if not CanonicalizePath(TempRootRaw, T) then
+  begin
+    Reason := '%TEMP% 自身无法规范化，边界无法确认';
+    Exit;
+  end;
+
+  if Length(P) <= Length(T) + 1 then
+  begin
+    Reason := '路径太短或就是 %TEMP% 本身';
+    Exit;
+  end;
+  if CompareText(Copy(P, 1, Length(T)), T) <> 0 then
+  begin
+    Reason := '不在 %TEMP% 之内';
+    Exit;
+  end;
+  if P[Length(T) + 1] <> '\' then
+  begin
+    Reason := '不在 %TEMP% 之内（分隔符不符）';
+    Exit;
+  end;
+
+  Leaf := '';
+  I := Length(P);
+  while (I > 1) and (P[I] <> '\') do
+  begin
+    Leaf := P[I] + Leaf;
+    I := I - 1;
+  end;
+  if Copy(Lowercase(Leaf), 1, 3) <> 'tc_' then
+  begin
+    Reason := '目录名不是 tc_ 前缀（测试专用）：' + Leaf;
+    Exit;
+  end;
+
+  if ChainHasReparse(P) then
+  begin
+    Reason := '路径链上存在目录联接/符号链接或无法确认（含卷根、%TEMP% 及其上级）：' + P;
+    Exit;
+  end;
+
+  ScanBudget := 4000;
+  if ScanTree(P, 8) then
+  begin
+    Reason := '目标目录内部存在目录联接/符号链接，或无法枚举，拒绝删除：' + P;
+    Exit;
+  end;
+
+  Result := P;
 end;
 
 function ResolveDeleteTarget(): String;
 var
-  P, T, Leaf: String;
-  I: Integer;
+  P, Reason: String;
 begin
   Result := '';
   P := Trim(ExpandConstant('{param:DATADIR|}'));
@@ -326,65 +523,11 @@ begin
     Exit;
   end;
 
-  T := NormalizePath(ExpandConstant('{%TEMP}'));
-  if T = '' then
-    Exit;
-  P := NormalizePath(P);
-  T := RemoveBackslashUnlessRoot(T);
-  P := RemoveBackslashUnlessRoot(P);
-
-  { 绝对路径：盘符 + 冒号 }
-  if (Length(P) < 3) or (P[2] <> ':') then
-  begin
-    Log('拒绝 /DATADIR：不是绝对路径');
-    Exit;
-  end;
-
-  { .. 段：路径里出现 ".." 一律拒绝（含 "a\..\b" 和 "..\x"） }
-  if Pos('..', P) > 0 then
-  begin
-    Log('拒绝 /DATADIR：包含 .. 路径段');
-    Exit;
-  end;
-
-  if Length(P) <= Length(T) + 1 then
-  begin
-    Log('拒绝 /DATADIR：路径太短或就是 %TEMP% 本身');
-    Exit;
-  end;
-  if CompareText(Copy(P, 1, Length(T)), T) <> 0 then
-  begin
-    Log('拒绝 /DATADIR：不在 %TEMP% 之内');
-    Exit;
-  end;
-  if P[Length(T) + 1] <> '\' then
-  begin
-    Log('拒绝 /DATADIR：不在 %TEMP% 之内（分隔符不符）');
-    Exit;
-  end;
-
-  { 最后一级目录名必须以 tc_ 开头 }
-  Leaf := '';
-  I := Length(P);
-  while (I > 1) and (P[I] <> '\') do
-  begin
-    Leaf := P[I] + Leaf;
-    I := I - 1;
-  end;
-  if Copy(Lowercase(Leaf), 1, 3) <> 'tc_' then
-  begin
-    Log('拒绝 /DATADIR：目录名不是 tc_ 前缀（测试专用）：' + Leaf);
-    Exit;
-  end;
-
-  { 目录联接 / 符号链接：任何一级是重解析点都拒绝 }
-  if HasReparsePoint(T, P) then
-  begin
-    Log('拒绝 /DATADIR：路径中存在目录联接或符号链接：' + P);
-    Exit;
-  end;
-
-  Result := P;
+  Result := ValidateDataDirCandidate(P, ExpandConstant('{%TEMP}'), Reason);
+  if Result = '' then
+    Log('拒绝 /DATADIR：' + Reason)
+  else
+    Log('/DATADIR 通过校验：' + Result);
 end;
 
 function InitializeUninstall(): Boolean;
@@ -414,7 +557,7 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  DataDir: String;
+  DataDir, Reason, TempRoot: String;
 begin
   if CurUninstallStep = usPostUninstall then
   begin
@@ -424,16 +567,39 @@ begin
       if DataDir = '' then
       begin
         { 给了不接受的 /DATADIR：什么都不删，绝不改删默认目录 }
-        Log('拒绝删除数据：/DATADIR 不可接受（见上一条日志）');
+        Log('拒绝删除数据：目标不可接受（见上一条日志）');
         Exit;
       end;
-      { 删除前再查一次（检查与删除之间可能被换成联接） }
-      if HasReparsePoint(RemoveBackslashUnlessRoot(NormalizePath(ExpandConstant('{%TEMP}'))), DataDir) then
+
+      { 校验和删除之间有时间差，删之前按同一条规则再跑一遍：
+        链上（含卷根与 %TEMP%）不能有重解析点，目录内部也不能有。
+        正常卸载走的是数据目录自己的路径链，起点是该路径的卷根。 }
+      TempRoot := ExpandConstant('{%TEMP}');
+      if Trim(ExpandConstant('{param:DATADIR|}')) = '' then
       begin
-        Log('拒绝删除数据：删除前复查发现重解析点，已放弃：' + DataDir);
-        Exit;
+        { 正常卸载：数据目录 = ExpectedDataDir()，只用链检查，不套 %TEMP% 边界 }
+        if ChainHasReparse(DataDir) then
+        begin
+          Log('拒绝删除数据：数据目录路径链上存在目录联接/符号链接或无法确认，已放弃：' + DataDir);
+          Exit;
+        end;
+        ScanBudget := 4000;
+        if ScanTree(DataDir, 8) then
+        begin
+          Log('拒绝删除数据：数据目录内部存在目录联接/符号链接或无法枚举，已放弃：' + DataDir);
+          Exit;
+        end;
+      end
+      else
+      begin
+        if ValidateDataDirCandidate(DataDir, TempRoot, Reason) = '' then
+        begin
+          Log('拒绝删除数据：删除前复查未通过（' + Reason + '），已放弃：' + DataDir);
+          Exit;
+        end;
       end;
-      if (DataDir <> '') and (Pos(':', DataDir) > 0) and DirExists(DataDir) then
+
+      if DirExists(DataDir) then
         DelTree(DataDir, True, True, True);
     end;
   end;

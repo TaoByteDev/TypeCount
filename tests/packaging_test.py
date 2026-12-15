@@ -374,21 +374,35 @@ def case_installer_hardened():
           "钩子=%s 仅静默=%s 限TEMP=%s 拒绝分支=%s"
           % ("{param:DATADIR|}" in iss, "UninstallSilent" in iss,
              "{%TEMP}" in iss, "拒绝删除数据" in iss))
-    # R3：路径规范化 + 加严条件（绝对路径 / 无 .. / tc_ 前缀 / 无重解析点）
+    # R3.1：路径规范化换成 CanonicalizePath（逐段对齐真实长名，UNC/设备路径/.. 一律拒绝）
     check("iss-datadir-normalized",
-          ("function NormalizePath" in iss) and ("if R[I] = '/' then" in iss)
-          and ("不是绝对路径" in iss),
-          "规范化函数=%s 斜杠归一=%s 绝对路径检查=%s"
-          % ("function NormalizePath" in iss, "if R[I] = '/' then" in iss,
-             "不是绝对路径" in iss))
+          ("function CanonicalizePath" in iss) and ("function IsDriveAbs" in iss)
+          and ("if S[I] = '/' then" in iss)
+          and ("if Comp = '..' then" in iss)
+          and ("Copy(S, 1, 2) = '\\\\'" in iss),
+          "规范化函数=%s 斜杠归一=%s 拒绝..=%s 拒绝UNC=%s"
+          % ("function CanonicalizePath" in iss, "if S[I] = '/' then" in iss,
+             "if Comp = '..' then" in iss, "Copy(S, 1, 2) = '\\\\'" in iss))
     check("iss-datadir-tc-prefix",
           ("Copy(Lowercase(Leaf), 1, 3) <> 'tc_'" in iss),
           "只接受 tc_ 前缀=%s" % ("Copy(Lowercase(Leaf), 1, 3) <> 'tc_'" in iss))
+    # 祖先链从卷根开始查（含 %TEMP% 自身及其上级），不是只看 %TEMP% 以下
     check("iss-datadir-no-reparse",
           ("function IsReparsePoint" in iss) and ("$400" in iss)
-          and ("HasReparsePoint" in iss) and ("删除前复查发现重解析点" in iss),
-          "重解析点检测=%s 删除前复查=%s"
-          % ("function IsReparsePoint" in iss, "删除前复查发现重解析点" in iss))
+          and ("function ChainHasReparse" in iss)
+          and ("Copy(Canon, 1, 3)" in iss)
+          and ("function ScanTree" in iss)
+          and ("删除前复查未通过" in iss),
+          "重解析点检测=%s 卷根起查=%s 内部扫描=%s 删除前复查=%s"
+          % ("function IsReparsePoint" in iss, "Copy(Canon, 1, 3)" in iss,
+             "function ScanTree" in iss, "删除前复查未通过" in iss))
+    # 正常卸载不套 %TEMP% 边界，走数据目录自己那条路径链
+    check("iss-uninstall-uses-own-root",
+          ("if Trim(ExpandConstant('{param:DATADIR|}')) = '' then" in iss)
+          and ("ChainHasReparse(DataDir)" in iss),
+          "区分正常卸载=%s 用自己的链=%s"
+          % ("if Trim(ExpandConstant('{param:DATADIR|}')) = '' then" in iss,
+             "ChainHasReparse(DataDir)" in iss))
     # 正常卸载（不给 /DATADIR）必须仍然只删 ExpectedDataDir
     check("iss-uninstall-default-keeps",
           ("Result := ExpectedDataDir();" in iss)
