@@ -554,6 +554,216 @@ end;
     shutil.rmtree(outside_real, ignore_errors=True)
 
 
+def _nested(root, levels):
+    """建 root\l1\l2\... 这样的嵌套目录，返回最里层的路径。"""
+    p = root
+    for i in range(1, levels + 1):
+        p = os.path.join(p, "l%d" % i)
+        os.makedirs(p, exist_ok=True)
+    return p
+
+
+def case_scan_depth_probe(iscc, work):
+    """R3.2：ScanTree 深度边界。深度用到底还有子目录必须判不安全。
+
+    全部目录/联接/文件都由本测试在独占临时目录里自己创建，不碰真实用户数据。
+    """
+    src = read_iss()
+    funcs = []
+    for n in PATH_SAFETY_FUNCS:
+        body = extract_function(src, n)
+        if not body:
+            check("depth-functions-extractable", False, "抽不到函数 %s" % n)
+            return
+        funcs.append(body)
+    gvar = extract_global_var(src, "ScanBudget")
+    if not gvar:
+        check("depth-functions-extractable", False, "抽不到全局 var ScanBudget")
+        return
+    check("depth-functions-extractable", True,
+          "抽出 %d 个函数 + ScanBudget" % len(funcs))
+
+    temp = tempfile.gettempdir()
+    outside_parent = os.path.join(ROOT, "build_test_outside")
+    os.makedirs(outside_parent, exist_ok=True)
+    outside_real = tempfile.mkdtemp(prefix="tc_depth_out_", dir=outside_parent)
+    keep_file = os.path.join(outside_real, "keep.txt")
+    with open(keep_file, "w", encoding="utf-8") as f:
+        f.write("keep-depth")
+
+    # 重解析点分别落在第 7 / 8 / 9 层
+    d7 = os.path.join(work, "tc_d7")
+    d8 = os.path.join(work, "tc_d8")
+    d9 = os.path.join(work, "tc_d9")
+    j7 = make_junction(os.path.join(_nested(d7, 6), "link"), outside_real)
+    j8 = make_junction(os.path.join(_nested(d8, 7), "link"), outside_real)
+    j9 = make_junction(os.path.join(_nested(d9, 8), "link"), outside_real)
+    check("depth-junctions-buildable", j7 and j8 and j9,
+          "第7层=%s 第8层=%s 第9层=%s" % (j7, j8, j9))
+
+    # 纯普通目录：7 层（最里层为空）应通过；8 层起就超限并拒绝。
+    # 深度 8 的语义 = 目标目录自身 + 7 层子目录，第 8 层子目录只能看见、进不去，
+    # 于是「看见却扫不了」按不安全处理。
+    chain7 = os.path.join(work, "tc_chain7")
+    chain8 = os.path.join(work, "tc_chain8")
+    chain9 = os.path.join(work, "tc_chain9")
+    chain10 = os.path.join(work, "tc_chain10")
+    _nested(chain7, 7)
+    _nested(chain8, 8)
+    _nested(chain9, 9)
+    _nested(chain10, 10)
+
+    shallow = os.path.join(work, "tc_shallow")
+    os.makedirs(os.path.join(shallow, "a", "b"), exist_ok=True)
+    with open(os.path.join(shallow, "a", "b", "stats.json"), "w", encoding="utf-8") as f:
+        f.write('{"probe":1}')
+
+    empty2 = os.path.join(work, "tc_empty2")
+    os.makedirs(empty2, exist_ok=True)
+
+    # 深度超限 + 联接指向外部：验证必须拒绝，外部文件和目标目录本身都不能动
+    deepout = os.path.join(work, "tc_deepout")
+    jdeep = make_junction(os.path.join(_nested(deepout, 8), "link"), outside_real)
+    check("depth-deepout-junction-buildable", jdeep, "第9层联接=%s" % jdeep)
+
+    out_txt = os.path.join(temp, "tc_r32_out.txt")
+    probe = r"""[Setup]
+AppName=TC Depth Probe
+AppVersion=1.0
+DefaultDirName={tmp}\tcdp
+CreateUninstallRegKey=no
+Uninstallable=no
+OutputDir=%s
+OutputBaseFilename=tc_depthprobe
+PrivilegesRequired=lowest
+DisableDirPage=yes
+DisableProgramGroupPage=yes
+ShowLanguageDialog=no
+
+[Code]
+%s
+
+procedure P(const K, V: String);
+begin
+  SaveStringToFile(ExpandConstant('{%%TEMP}') + '\tc_r32_out.txt', K + '=' + V + #13#10, True);
+end;
+
+function BoolStr(const B: Boolean): String;
+begin
+  if B then Result := '1' else Result := '0';
+end;
+
+function InitializeSetup(): Boolean;
+var
+  T, B, R: String;
+begin
+  T := ExpandConstant('{%%TEMP}');
+  B := '%s';
+  SaveStringToFile(T + '\tc_r32_out.txt', '', False);
+
+  ScanBudget := 4000; P('d7', BoolStr(ScanTree(B + '\tc_d7', 8)));
+  ScanBudget := 4000; P('d8', BoolStr(ScanTree(B + '\tc_d8', 8)));
+  ScanBudget := 4000; P('d9', BoolStr(ScanTree(B + '\tc_d9', 8)));
+  ScanBudget := 4000; P('chain7', BoolStr(ScanTree(B + '\tc_chain7', 8)));
+  ScanBudget := 4000; P('chain8', BoolStr(ScanTree(B + '\tc_chain8', 8)));
+  ScanBudget := 4000; P('chain9', BoolStr(ScanTree(B + '\tc_chain9', 8)));
+  ScanBudget := 4000; P('chain10', BoolStr(ScanTree(B + '\tc_chain10', 8)));
+  ScanBudget := 4000; P('shallow', BoolStr(ScanTree(B + '\tc_shallow', 8)));
+  ScanBudget := 4000; P('empty2', BoolStr(ScanTree(B + '\tc_empty2', 8)));
+
+  R := '';
+  P('v_chain7', ValidateDataDirCandidate(B + '\tc_chain7', T, R));
+  R := '';
+  P('v_chain9', ValidateDataDirCandidate(B + '\tc_chain9', T, R));
+  P('v_chain9_reason', R);
+  R := '';
+  P('v_shallow', ValidateDataDirCandidate(B + '\tc_shallow', T, R));
+  R := '';
+  P('v_deepout', ValidateDataDirCandidate(B + '\tc_deepout', T, R));
+  P('v_deepout_reason', R);
+
+  Result := False;
+end;
+""" % (work, "\n\n".join([gvar] + funcs), work)
+
+    probe_iss = os.path.join(work, "depth.iss")
+    with open(probe_iss, "w", encoding="utf-8-sig") as f:
+        f.write(probe)
+    r = run([iscc, "/Qp", probe_iss])
+    exe = os.path.join(work, "tc_depthprobe.exe")
+    if not (r.returncode == 0 and os.path.isfile(exe)):
+        check("depth-probe-build", False,
+              "rc=%s 输出尾=%s" % (r.returncode,
+                                   r.stdout.decode("utf-8", "replace").strip()[-600:]))
+        shutil.rmtree(outside_real, ignore_errors=True)
+        return
+    check("depth-probe-build", True, "编译成功")
+
+    if os.path.isfile(out_txt):
+        os.remove(out_txt)
+    rr = run([exe, "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART"], timeout=180)
+    deadline = time.time() + 30
+    while not os.path.isfile(out_txt) and time.time() < deadline:
+        time.sleep(0.2)
+    if not os.path.isfile(out_txt):
+        check("depth-probe-run", False, "探针没写结果 rc=%s" % rr.returncode)
+        shutil.rmtree(outside_real, ignore_errors=True)
+        return
+    check("depth-probe-run", True, "探针退出码=%s 未安装任何文件" % rr.returncode)
+
+    got = {}
+    with open(out_txt, encoding="mbcs", errors="replace") as f:
+        for ln in f.read().splitlines():
+            if "=" in ln:
+                k, v = ln.split("=", 1)
+                got[k.strip()] = v.strip()
+    os.remove(out_txt)
+
+    check("depth-junction-level7-refused", got.get("d7") == "1",
+          "第7层联接 判定=%s（1=不安全）" % got.get("d7"))
+    check("depth-junction-level8-refused", got.get("d8") == "1",
+          "第8层联接 判定=%s" % got.get("d8"))
+    check("depth-junction-level9-refused", got.get("d9") == "1",
+          "第9层联接 判定=%s" % got.get("d9"))
+    check("depth-plain-chain7-accepted", got.get("chain7") == "0",
+          "7 层普通目录（最里层为空）判定=%s" % got.get("chain7"))
+    check("depth-plain-chain8-refused", got.get("chain8") == "1",
+          "8 层普通目录（超出可扫描深度）判定=%s" % got.get("chain8"))
+    check("depth-plain-chain9-refused", got.get("chain9") == "1",
+          "9 层普通目录判定=%s（深度到底还见子目录 → 拒绝）" % got.get("chain9"))
+    check("depth-plain-chain10-refused", got.get("chain10") == "1",
+          "10 层普通目录判定=%s" % got.get("chain10"))
+    check("depth-shallow-accepted", got.get("shallow") == "0",
+          "浅层目录判定=%s" % got.get("shallow"))
+    check("depth-empty-accepted", got.get("empty2") == "0",
+          "空目录判定=%s" % got.get("empty2"))
+
+    check("depth-validate-chain7-accepted",
+          os.path.normcase(got.get("v_chain7", "")) == os.path.normcase(chain7),
+          "得到=%s 期望=%s" % (got.get("v_chain7"), chain7))
+    check("depth-validate-shallow-accepted",
+          os.path.normcase(got.get("v_shallow", "")) == os.path.normcase(shallow),
+          "得到=%s 期望=%s" % (got.get("v_shallow"), shallow))
+    check("depth-validate-chain9-refused", got.get("v_chain9") == "",
+          "得到=%r 原因=%s" % (got.get("v_chain9"), got.get("v_chain9_reason")))
+    check("depth-validate-deepout-refused",
+          got.get("v_deepout") == "" and got.get("v_deepout_reason") != "",
+          "得到=%r 原因=%s" % (got.get("v_deepout"), got.get("v_deepout_reason")))
+
+    # 拒绝之后：外部目标文件与本次测试自己建的 tc_ 目录都必须原样在
+    ok_keep = False
+    if os.path.isfile(keep_file):
+        with open(keep_file, encoding="utf-8") as f:
+            ok_keep = f.read() == "keep-depth"
+    check("depth-outside-file-intact", ok_keep, "keep.txt 内容未变=%s" % ok_keep)
+    check("depth-target-dir-intact", os.path.isdir(deepout),
+          "tc_deepout 仍在=%s" % os.path.isdir(deepout))
+    check("depth-outside-dir-intact", os.path.isdir(outside_real),
+          "外部目录仍在=%s" % os.path.isdir(outside_real))
+
+    shutil.rmtree(outside_real, ignore_errors=True)
+
+
 def main():
     iscc = find_iscc()
     if not iscc:
@@ -570,6 +780,7 @@ def main():
         case_compile_full(iscc)
         case_mutex_probe(iscc, work)
         case_path_safety_probe(iscc, work)
+        case_scan_depth_probe(iscc, work)
     finally:
         pass
 

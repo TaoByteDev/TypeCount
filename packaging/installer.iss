@@ -401,8 +401,11 @@ begin
     Result := True;
 end;
 
-{ 递归扫目标目录内部有没有重解析点。返回 True = 不安全（含枚举失败、超预算）。
-  枚举失败一律按不安全处理：打不开就说明无法确认里面是什么。 }
+{ 递归扫目标目录内部有没有重解析点。返回 True = 不安全（含枚举失败、超预算、到底没扫完）。
+  两条「没检查到就当有风险」的规则：
+    - 目录打不开 / FindFirst 失败 → 不安全；
+    - 深度用到底（Depth = 1）却还遇到子目录 → 不安全，因为再往下就看不见了，
+      里面有没有目录联接无从确认，宁可整棵拒绝删除。 }
 function ScanTree(const Dir: String; Depth: Integer): Boolean;
 var
   FR: TFindRec;
@@ -425,11 +428,19 @@ begin
       begin
         if (FR.Attributes and $400) <> 0 then
           Bad := True
-        else if ((FR.Attributes and $10) <> 0) and (Depth > 1) then
+        else if (FR.Attributes and $10) <> 0 then
         begin
-          Child := Dir + '\' + FR.Name;
-          if ScanTree(Child, Depth - 1) then
+          if Depth <= 1 then
+          begin
+            { 还能看到一层目录，但已经没有剩余深度去扫它内部：判不安全 }
             Bad := True;
+          end
+          else
+          begin
+            Child := Dir + '\' + FR.Name;
+            if ScanTree(Child, Depth - 1) then
+              Bad := True;
+          end;
         end;
       end;
     until Bad or (not FindNext(FR));

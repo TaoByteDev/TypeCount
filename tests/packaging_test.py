@@ -396,6 +396,21 @@ def case_installer_hardened():
           "重解析点检测=%s 卷根起查=%s 内部扫描=%s 删除前复查=%s"
           % ("function IsReparsePoint" in iss, "Copy(Canon, 1, 3)" in iss,
              "function ScanTree" in iss, "删除前复查未通过" in iss))
+    # R3.2：深度用到底还遇到子目录必须判不安全（不能「没扫到=没风险」）
+    check("iss-scantree-depth-refuses",
+          ("if Depth <= 1 then" in iss)
+          and ("Bad := True;" in iss)
+          and ("and (Depth > 1)" not in iss),
+          "到底拒绝=%s 旧跳过写法已移除=%s"
+          % ("if Depth <= 1 then" in iss, "and (Depth > 1)" not in iss))
+    # 条目预算保留
+    check("iss-scantree-budget-kept",
+          ("ScanBudget := ScanBudget - 1;" in iss)
+          and ("if ScanBudget < 0 then" in iss)
+          and ("ScanBudget := 4000;" in iss),
+          "预算递减=%s 超预算拒绝=%s"
+          % ("ScanBudget := ScanBudget - 1;" in iss, "if ScanBudget < 0 then" in iss))
+
     # 正常卸载不套 %TEMP% 边界，走数据目录自己那条路径链
     check("iss-uninstall-uses-own-root",
           ("if Trim(ExpandConstant('{param:DATADIR|}')) = '' then" in iss)
