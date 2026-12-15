@@ -238,6 +238,7 @@ $suites = @(
     @{ Name = "safety_test"; Args = @("tests\safety_test.py") },
     @{ Name = "security_fix_test"; Args = @("tests\security_fix_test.py") },
     @{ Name = "packaging_test"; Args = @("tests\packaging_test.py") },
+    @{ Name = "installer_probe_test"; Args = @("tests\installer_probe_test.py") },
     @{ Name = "privacy_test"; Args = @("tests\privacy_test.py") },
     @{ Name = "robustness_test"; Args = @("tests\robustness_test.py") },
     @{ Name = "soak_test"; Args = @("tests\soak_test.py", "--minutes", "1") }

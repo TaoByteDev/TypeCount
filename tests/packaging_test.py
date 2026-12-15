@@ -243,10 +243,45 @@ def case_verify_real_data_untouched():
           ("hasDataDirHook" in v) and ("SKIP-NOT-RUN" in v),
           "hook检查=%s 跳过标记=%s" % ("hasDataDirHook" in v, "SKIP-NOT-RUN" in v))
 
-    # 清理临时目录要有双重限制：必须在 %TEMP% 内、名字必须 tc_verify_*
+    # 清理运行目录要有双重限制：必须在 %TEMP% 内、名字必须是本次 PID 的 tc_verify_<pid>_*
     check("verify-temp-cleanup-guarded",
-          ("Split-Path -Leaf $tmpRoot" in v) and ("拒绝清理临时目录" in v),
-          "名字校验=%s 拒绝分支=%s" % ("Split-Path -Leaf $tmpRoot" in v, "拒绝清理临时目录" in v))
+          ("tc_verify_\"" in v or "tc_verify_\" + $PID" in v)
+          and ("拒绝清理运行目录" in v)
+          and ("okLeaf = $leaf.StartsWith(\"tc_verify_\" + $PID + \"_\")" in v),
+          "PID名字校验=%s 拒绝分支=%s"
+          % ("okLeaf = $leaf.StartsWith" in v, "拒绝清理运行目录" in v))
+
+    # R3：不得再整目录删固定 build_test；每次运行必须建唯一工作目录
+    check("verify-no-whole-build_test-delete",
+          ('Remove-Item $work -Recurse' not in v)
+          and ('Join-Path $root "build_test"' not in v),
+          "旧整删=%s 旧固定目录=%s"
+          % ('Remove-Item $work -Recurse' in v, 'Join-Path $root "build_test"' in v))
+    check("verify-workdir-unique",
+          ('tc_verify_" + $PID + "_" + (Get-Date -Format' in v)
+          and ("$script:runDir = Join-Path" in v)
+          and ("本次运行目录：" in v),
+          "唯一目录=%s 记录在案=%s"
+          % ("tc_verify_\" + $PID" in v, "本次运行目录：" in v))
+
+    # outsideProbe 必须有独立的、带范围校验的清理逻辑（不能只靠顺带删工作目录）
+    check("verify-outside-probe-cleanup",
+          ("function Remove-OutsideDir" in v) and ("tc_outside_" in v)
+          and ("拒绝清理越界探针目录" in v),
+          "函数=%s 前缀=%s 拒绝分支=%s"
+          % ("function Remove-OutsideDir" in v, "tc_outside_" in v,
+             "拒绝清理越界探针目录" in v))
+
+    # 异常退出要走到清理（trap），且顺序是先 outside 再运行目录
+    check("verify-trap-cleanup",
+          ("trap {" in v) and ("异常终止：" in v) and ("Remove-OutsideDir" in v),
+          "trap=%s 文案=%s" % ("trap {" in v, "异常终止：" in v))
+
+    # 目录联接用例必须在（换掉 TEMP 里的 tc_ 目录后再要求安装器拒绝）
+    check("verify-junction-case",
+          ("T10e 目录联接不被跟随" in v) and ("New-Item -ItemType Junction" in v),
+          "用例=%s 建联接=%s"
+          % ("T10e 目录联接不被跟随" in v, "New-Item -ItemType Junction" in v))
 
 
 def case_verify_probe_runtime():
@@ -339,6 +374,28 @@ def case_installer_hardened():
           "钩子=%s 仅静默=%s 限TEMP=%s 拒绝分支=%s"
           % ("{param:DATADIR|}" in iss, "UninstallSilent" in iss,
              "{%TEMP}" in iss, "拒绝删除数据" in iss))
+    # R3：路径规范化 + 加严条件（绝对路径 / 无 .. / tc_ 前缀 / 无重解析点）
+    check("iss-datadir-normalized",
+          ("function NormalizePath" in iss) and ("if R[I] = '/' then" in iss)
+          and ("不是绝对路径" in iss),
+          "规范化函数=%s 斜杠归一=%s 绝对路径检查=%s"
+          % ("function NormalizePath" in iss, "if R[I] = '/' then" in iss,
+             "不是绝对路径" in iss))
+    check("iss-datadir-tc-prefix",
+          ("Copy(Lowercase(Leaf), 1, 3) <> 'tc_'" in iss),
+          "只接受 tc_ 前缀=%s" % ("Copy(Lowercase(Leaf), 1, 3) <> 'tc_'" in iss))
+    check("iss-datadir-no-reparse",
+          ("function IsReparsePoint" in iss) and ("$400" in iss)
+          and ("HasReparsePoint" in iss) and ("删除前复查发现重解析点" in iss),
+          "重解析点检测=%s 删除前复查=%s"
+          % ("function IsReparsePoint" in iss, "删除前复查发现重解析点" in iss))
+    # 正常卸载（不给 /DATADIR）必须仍然只删 ExpectedDataDir
+    check("iss-uninstall-default-keeps",
+          ("Result := ExpectedDataDir();" in iss)
+          and ("mbConfirmation, MB_YESNO or MB_DEFBUTTON2" in iss),
+          "默认路径=%s 默认保留询问=%s"
+          % ("Result := ExpectedDataDir();" in iss,
+             "mbConfirmation, MB_YESNO or MB_DEFBUTTON2" in iss))
     raw = read(os.path.join(PKG, "installer.iss"))
     check("iss-bom", raw.startswith(b"\xef\xbb\xbf"), "前 3 字节=%s" % raw[:3].hex())
 

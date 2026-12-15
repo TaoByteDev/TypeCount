@@ -6,7 +6,9 @@ $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $false   # icacls 非零退出不该中断整个验证
 $root = Split-Path -Parent $PSScriptRoot
 $setup = Join-Path $root "dist-installer\TypeCount_Setup.exe"
-$work = Join-Path $root "build_test"
+$work = $null      # 真正的值在下面按「本次运行唯一」生成（旧版固定 build_test 并整个删掉）
+$script:runDir = $null
+$script:outsideDir = $null
 # v1.4.7 发行准备：报告名跟真实版本走，不再写死 v1.4.1（避免版本记录混乱）
 $src = Get-Content (Join-Path $root "typecount.py") -Raw -Encoding utf8
 if ($src -match '(?m)^VERSION = "([^"]+)"') { $ver = $Matches[1] } else { throw "读不到 VERSION（typecount.py）" }
@@ -61,8 +63,61 @@ $requireAdmin = $ascii.Contains("requireAdministrator")
 Case "T2a 清单 asInvoker" ($asInvoker -and -not $requireAdmin) ("asInvoker=$asInvoker requireAdministrator=$requireAdmin")
 
 # ---------- 准备 ----------
-if (Test-Path $work) { Remove-Item $work -Recurse -Force }
+# v1.4.7 R3：不再固定 build_test 然后整目录删。每次运行在 %TEMP% 下建一个本次独占的
+# 工作目录（名字带 PID + 时间戳），退出时只删这一个；认不出是自己建的就只报错不删。
+function Remove-RunDir {
+    if (-not $script:runDir) { return }
+    if (-not (Test-Path -LiteralPath $script:runDir)) { return }
+    $real = (Resolve-Path -LiteralPath $script:runDir).Path
+    $temp = [System.IO.Path]::GetTempPath().TrimEnd('\')
+    $leaf = Split-Path -Leaf $real
+    $okPath = $real.StartsWith($temp + '\', [System.StringComparison]::OrdinalIgnoreCase)
+    $okLeaf = $leaf.StartsWith("tc_verify_" + $PID + "_")
+    $attr = [int](Get-Item -LiteralPath $real -Force).Attributes
+    $isLink = ($attr -band 0x400) -ne 0
+    if (-not ($okPath -and $okLeaf -and (-not $isLink))) {
+        Say ("拒绝清理运行目录（路径/名字/属性不符）：" + $real)
+        return
+    }
+    try {
+        Remove-Item -LiteralPath $real -Recurse -Force -ErrorAction Stop
+        Say ("已清理本次运行目录：" + $real)
+    } catch {
+        Say ("清理运行目录失败（未扩大范围）：" + $_.Exception.Message)
+    }
+}
+
+function Remove-OutsideDir {
+    if (-not $script:outsideDir) { return }
+    if (-not (Test-Path -LiteralPath $script:outsideDir)) { return }
+    $real = (Resolve-Path -LiteralPath $script:outsideDir).Path
+    $leaf = Split-Path -Leaf $real
+    $okParent = $real.StartsWith(($root + '\'), [System.StringComparison]::OrdinalIgnoreCase)
+    $okLeaf = $leaf.StartsWith("tc_outside_")
+    if (-not ($okParent -and $okLeaf)) {
+        Say ("拒绝清理越界探针目录（路径/名字不符）：" + $real)
+        return
+    }
+    try {
+        Remove-Item -LiteralPath $real -Recurse -Force -ErrorAction Stop
+        Say ("已清理越界探针目录：" + $real)
+    } catch {
+        Say ("清理越界探针目录失败（未扩大范围）：" + $_.Exception.Message)
+    }
+}
+
+# 任何未捕获的终止错误都要走一遍清理，且只清自己那一个目录
+trap {
+    Say ("异常终止：" + $_.Exception.Message)
+    Remove-OutsideDir
+    Remove-RunDir
+    exit 2
+}
+
+$script:runDir = Join-Path ([System.IO.Path]::GetTempPath()) ("tc_verify_" + $PID + "_" + (Get-Date -Format "yyyyMMdd-HHmmss-fff"))
+$work = $script:runDir
 New-Item -ItemType Directory -Force $work | Out-Null
+Say ("本次运行目录：$work")
 $appDir = Join-Path $work "安装 测试目录\TypeCount 程序"
 $dataKeep = Join-Path $work "data_keep"
 $installLog = Join-Path $work "install1.log"
@@ -193,12 +248,11 @@ function Get-DataSnapshot($dir) {
 }
 $realBefore = Get-DataSnapshot $realData
 
-# 本次独占临时根目录：名字带 pid 和时间戳，只清理这一个目录
-$tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("tc_verify_" + $PID + "_" + (Get-Date -Format "yyyyMMdd-HHmmss-fff"))
-New-Item -ItemType Directory -Force $tmpRoot | Out-Null
-$probeData = Join-Path $tmpRoot "probe_data"
-$outsideProbe = Join-Path $work "outside_probe_data"     # 故意放在 %TEMP% 之外，用来验证钩子会拒绝
-
+# 探针目录放在本次运行目录里（前缀 tc_，安装器的钩子只接受 %TEMP% 下 tc_ 开头的路径）
+$probeData = Join-Path $work "tc_probe_data"
+# 越界探针必须真的在 %TEMP% 之外：放在仓库根的 build_test_outside 下（.gitignore 已忽略）
+$script:outsideDir = Join-Path (Join-Path $root "build_test_outside") ("tc_outside_" + $PID + "_" + (Get-Date -Format "yyyyMMdd-HHmmss"))
+$outsideProbe = $script:outsideDir
 $issSrc = Get-Content (Join-Path $root "packaging\installer.iss") -Raw -Encoding utf8
 $hasDataDirHook = $issSrc -match 'DATADIR'
 
@@ -227,17 +281,37 @@ if (-not $hasDataDirHook) {
         Start-Sleep -Seconds 6
         $markerKept = Test-Path -LiteralPath $marker
         Case "T10c 越界 /DATADIR 被拒绝且标记文件保留" ((-not $rcI2.TimedOut) -and $markerKept) ((RcText $rcI2) + " markerKept=$markerKept path=$outsideProbe")
-    } finally {
-        # 只清本次自己建的临时根目录；名字和位置都对不上就只报错不删
-        if (Test-Path -LiteralPath $tmpRoot) {
-            $inTemp = $tmpRoot.StartsWith([System.IO.Path]::GetTempPath(), [System.StringComparison]::OrdinalIgnoreCase)
-            if ($inTemp -and (Split-Path -Leaf $tmpRoot) -like "tc_verify_*") {
-                try { Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction Stop }
-                catch { Say ("清理临时目录失败（未扩大范围）：" + $_.Exception.Message) }
-            } else {
-                Say ("拒绝清理临时目录（不在 %TEMP% 或名字不符）：" + $tmpRoot)
-            }
+
+        # --- T10e 目录联接：把 TEMP 里的 tc_ 探针换成指向「越界目录」的 junction，
+        #     安装器必须拒绝删除（否则 DelTree 会顺着联接把外面删掉） ---
+        $linkParent = Join-Path $work "tc_link_data"
+        New-Item -ItemType Directory -Force $linkParent | Out-Null
+        $victim = Join-Path $script:outsideDir "tc_victim"
+        New-Item -ItemType Directory -Force $victim | Out-Null
+        $victimMarker = Join-Path $victim "keep.txt"
+        [System.IO.File]::WriteAllText($victimMarker, "keep")
+        $linkPath = Join-Path $work "tc_linked"
+        $mklinkOk = $false
+        try {
+            New-Item -ItemType Junction -Path $linkPath -Target $victim -ErrorAction Stop | Out-Null
+            $mklinkOk = Test-Path -LiteralPath $linkPath
+        } catch {
+            try {
+                & cmd /c mklink /J "$linkPath" "$victim" | Out-Null
+                $mklinkOk = Test-Path -LiteralPath $linkPath
+            } catch { $mklinkOk = $false }
         }
+        if (-not $mklinkOk) {
+            Case "T10e 目录联接不被跟随" $false "SKIP-NOT-RUN：当前环境无法创建 junction（New-Item Junction 和 mklink 都失败）"
+        } else {
+            & (Join-Path $appDir "unins000.exe") /VERYSILENT /SUPPRESSMSGBOXES /NORESTART "/DELETEDATA=1" "/DATADIR=$linkPath" | Out-Null
+            Start-Sleep -Seconds 6
+            $victimKept = Test-Path -LiteralPath $victimMarker
+            Case "T10e 目录联接不被跟随" $victimKept ("victimKept=$victimKept link=$linkPath")
+        }
+    } finally {
+        # 越界探针目录单独清，规则：必须在仓库根下、名字前缀 tc_outside_
+        Remove-OutsideDir
     }
 
     # --- T10b 真实数据目录：文件集合与哈希都必须和开始时完全一致 ---
@@ -284,4 +358,8 @@ $fail = ($script:results | Where-Object Result -eq "FAIL").Count
 $script:results | ForEach-Object { Say ("{0}  {1}  {2}" -f $_.Result, $_.Name, $_.Detail) }
 Say ("通过 $pass 项，失败 $fail 项")
 Say ("报告: $report")
+
+# 本次运行目录只在这里清一次（异常路径由 trap 兜），失败只报告不扩大范围
+Remove-OutsideDir
+Remove-RunDir
 if ($fail -gt 0) { exit 1 }

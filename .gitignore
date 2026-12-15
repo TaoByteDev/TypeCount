@@ -7,6 +7,7 @@ error.log
 # 打包产物与测试构建目录
 build/
 build_test/
+build_test_outside/
 dist/
 dist-installer/
 

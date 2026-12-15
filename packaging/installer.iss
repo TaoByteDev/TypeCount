@@ -81,28 +81,82 @@ end;
 
 { ---------------- 单实例检测 ----------------
   为什么不用 AppMutex= 指令：typecount.py 的互斥量名是按数据目录算出来的
-  （Local\TypeCount_<stable_tag(DATA_DIR.lower())>，stable_tag 是 32 位 FNV-1a），
-  数据目录里带用户名，每个 Windows 用户都不一样。AppMutex 是编译期写死的常量，
-  对不上。这里用同样的算法在 [Code] 里算出同一个名字，再调 CheckForMutexes，
-  效果等价，而且升级时能准确判断"这个用户的那一份是否在跑"。
-   已知限制：路径含非 ASCII 字符时，Pascal 侧按 ANSI 取字节、Python 侧按 UTF-8，
-   哈希会对不上；这种情况下退回按窗口名查找，仍然能发现运行中的实例。 }
-function Fnv1a32Tag(const S: AnsiString): String;
-var
-  i: Integer;
-  h: LongWord;
+  （Local\TypeCount_<stable_tag(DATA_DIR.lower())>，stable_tag 是 32 位 FNV-1a，
+  输入按 UTF-8 编码），数据目录里带用户名，每个 Windows 用户都不一样。
+  AppMutex 是编译期写死的常量，对不上。这里用同样的算法在 [Code] 里算同一个名字，
+  再调 CheckForMutexes，效果等价。
+  注意：Pascal 这侧必须和 Python 一样按 UTF-8 取字节，所以下面按码点自己拆字节；
+  直接拿 AnsiString 会在中文用户名下算错（Windows ANSI 代码页 ≠ UTF-8）。 }
+procedure FnvStep(var H: LongWord; B: Byte);
 begin
-  h := 2166136261;
-  for i := 1 to Length(S) do
+  H := (H xor LongWord(B)) * 16777619;
+end;
+
+{ Inno 的 Pascal Script 没有 IntToHex，也不支持函数内 const，自己拼 8 位小写十六进制 }
+function Hex8(const V: LongWord): String;
+var
+  I: Integer;
+  N: LongWord;
+  Digits: String;
+begin
+  Digits := '0123456789abcdef';
+  Result := '';
+  N := V;
+  for I := 1 to 8 do
   begin
-    h := (h xor LongWord(Ord(S[i]))) * 16777619;
+    Result := Digits[(N and $F) + 1] + Result;
+    N := N shr 4;
   end;
-  Result := Lowercase(IntToHex(h, 8));
+end;
+
+function Fnv1a32Tag(const S: String): String;
+var
+  I, N: Integer;
+  CP: Cardinal;
+  T: String;
+  H: LongWord;
+begin
+  T := Lowercase(S);
+  H := 2166136261;
+  I := 1;
+  N := Length(T);
+  while I <= N do
+  begin
+    CP := Ord(T[I]);
+    { 代理对：拼成一个码点再编码 }
+    if (CP >= $D800) and (CP <= $DBFF) and (I < N) then
+    begin
+      CP := $10000 + ((CP - $D800) shl 10) + (Ord(T[I + 1]) - $DC00);
+      I := I + 1;
+    end;
+    if CP < $80 then
+      FnvStep(H, Byte(CP))
+    else if CP < $800 then
+    begin
+      FnvStep(H, Byte($C0 or (CP shr 6)));
+      FnvStep(H, Byte($80 or (CP and $3F)));
+    end
+    else if CP < $10000 then
+    begin
+      FnvStep(H, Byte($E0 or (CP shr 12)));
+      FnvStep(H, Byte($80 or ((CP shr 6) and $3F)));
+      FnvStep(H, Byte($80 or (CP and $3F)));
+    end
+    else
+    begin
+      FnvStep(H, Byte($F0 or (CP shr 18)));
+      FnvStep(H, Byte($80 or ((CP shr 12) and $3F)));
+      FnvStep(H, Byte($80 or ((CP shr 6) and $3F)));
+      FnvStep(H, Byte($80 or (CP and $3F)));
+    end;
+    I := I + 1;
+  end;
+  Result := Hex8(H);
 end;
 
 function AppMutexName(): String;
 begin
-  Result := 'Local\TypeCount_' + Fnv1a32Tag(Lowercase(AnsiString(ExpectedDataDir())));
+  Result := 'Local\TypeCount_' + Fnv1a32Tag(ExpectedDataDir());
 end;
 
 function IsTypeCountRunning(): Boolean;
@@ -186,18 +240,82 @@ end;
 
 { ---------------- 卸载删数据 ----------------
   /DATADIR=<path> 只是为了自动化测试能在一个临时目录里验证"删除数据"分支而存在的
-  测试钩子，正常卸载不会用到它：
-    - 只在静默卸载时生效；
-    - 路径必须严格位于 %TEMP% 之内；
-    - 任何不满足的情况一律「拒绝删除」，绝不退回删默认数据目录。 }
+  测试钩子，正常卸载不会用到它。收紧后的规则（任一条不满足就「什么都不删」）：
+    1. 只在静默卸载时生效；
+    2. 路径做规范化（去首尾空格、/ 转 \、去尾部反斜杠）后必须是绝对路径；
+    3. 必须严格位于 %TEMP% 之内，且不能是 %TEMP% 本身；
+    4. 不允许出现 .. 段（归一化后的路径里也不许）；
+    5. 最后一级目录名必须以 tc_ 开头（测试专用前缀，挡掉随便指向别的临时目录）；
+    6. 从 %TEMP% 往下每一级（含目标本身）都不能是重解析点（目录联接/符号链接），
+       否则 DelTree 会顺着联接删到外面去；
+    7. 任何拒绝分支都只记日志，绝不回退去删默认数据目录。 }
+
+function NormalizePath(const S: String): String;
+var
+  I: Integer;
+  R: String;
+begin
+  R := Trim(S);
+  for I := 1 to Length(R) do
+  begin
+    if R[I] = '/' then
+      R[I] := '\';
+  end;
+  Result := R;
+end;
+
+{ [Code] 里没有 GetFileAttributes，用 FindFirst 读属性位：
+  FILE_ATTRIBUTE_REPARSE_POINT = $400，目录联接和符号链接都会带这一位 }
+function IsReparsePoint(const Path: String): Boolean;
+var
+  FR: TFindRec;
+begin
+  Result := False;
+  if FindFirst(Path, FR) then
+  begin
+    try
+      Result := (FR.Attributes and $400) <> 0;
+    finally
+      FindClose(FR);
+    end;
+  end;
+end;
+
+{ 有任一段是重解析点就返回 True }
+function HasReparsePoint(const Root, Full: String): Boolean;
+var
+  I: Integer;
+  Prefix: String;
+begin
+  Result := False;
+  I := Length(Root) + 1;
+  while I <= Length(Full) do
+  begin
+    if Full[I] = '\' then
+    begin
+      Prefix := Copy(Full, 1, I - 1);
+      if IsReparsePoint(Prefix) then
+      begin
+        Result := True;
+        Exit;
+      end;
+    end;
+    I := I + 1;
+  end;
+  if IsReparsePoint(Full) then
+    Result := True;
+end;
+
 function ResolveDeleteTarget(): String;
 var
-  P, T: String;
+  P, T, Leaf: String;
+  I: Integer;
 begin
   Result := '';
   P := Trim(ExpandConstant('{param:DATADIR|}'));
   if P = '' then
   begin
+    { 没给测试参数：保持原有行为，删的就是这个用户自己的数据目录 }
     Result := ExpectedDataDir();
     Exit;
   end;
@@ -208,19 +326,64 @@ begin
     Exit;
   end;
 
-  T := ExpandConstant('{%TEMP}');
+  T := NormalizePath(ExpandConstant('{%TEMP}'));
   if T = '' then
     Exit;
-  P := RemoveBackslashUnlessRoot(P);
+  P := NormalizePath(P);
   T := RemoveBackslashUnlessRoot(T);
-  if Length(P) <= Length(T) + 1 then
+  P := RemoveBackslashUnlessRoot(P);
+
+  { 绝对路径：盘符 + 冒号 }
+  if (Length(P) < 3) or (P[2] <> ':') then
+  begin
+    Log('拒绝 /DATADIR：不是绝对路径');
     Exit;
-  if CompareText(Copy(P, 1, Length(T)), T) <> 0 then
-    Exit;
-  if P[Length(T) + 1] <> '\' then
-    Exit;
+  end;
+
+  { .. 段：路径里出现 ".." 一律拒绝（含 "a\..\b" 和 "..\x"） }
   if Pos('..', P) > 0 then
+  begin
+    Log('拒绝 /DATADIR：包含 .. 路径段');
     Exit;
+  end;
+
+  if Length(P) <= Length(T) + 1 then
+  begin
+    Log('拒绝 /DATADIR：路径太短或就是 %TEMP% 本身');
+    Exit;
+  end;
+  if CompareText(Copy(P, 1, Length(T)), T) <> 0 then
+  begin
+    Log('拒绝 /DATADIR：不在 %TEMP% 之内');
+    Exit;
+  end;
+  if P[Length(T) + 1] <> '\' then
+  begin
+    Log('拒绝 /DATADIR：不在 %TEMP% 之内（分隔符不符）');
+    Exit;
+  end;
+
+  { 最后一级目录名必须以 tc_ 开头 }
+  Leaf := '';
+  I := Length(P);
+  while (I > 1) and (P[I] <> '\') do
+  begin
+    Leaf := P[I] + Leaf;
+    I := I - 1;
+  end;
+  if Copy(Lowercase(Leaf), 1, 3) <> 'tc_' then
+  begin
+    Log('拒绝 /DATADIR：目录名不是 tc_ 前缀（测试专用）：' + Leaf);
+    Exit;
+  end;
+
+  { 目录联接 / 符号链接：任何一级是重解析点都拒绝 }
+  if HasReparsePoint(T, P) then
+  begin
+    Log('拒绝 /DATADIR：路径中存在目录联接或符号链接：' + P);
+    Exit;
+  end;
+
   Result := P;
 end;
 
@@ -261,7 +424,13 @@ begin
       if DataDir = '' then
       begin
         { 给了不接受的 /DATADIR：什么都不删，绝不改删默认目录 }
-        Log('拒绝删除数据：/DATADIR 不可接受（非静默卸载、不在 %TEMP% 内或含 ..）');
+        Log('拒绝删除数据：/DATADIR 不可接受（见上一条日志）');
+        Exit;
+      end;
+      { 删除前再查一次（检查与删除之间可能被换成联接） }
+      if HasReparsePoint(RemoveBackslashUnlessRoot(NormalizePath(ExpandConstant('{%TEMP}'))), DataDir) then
+      begin
+        Log('拒绝删除数据：删除前复查发现重解析点，已放弃：' + DataDir);
         Exit;
       end;
       if (DataDir <> '') and (Pos(':', DataDir) > 0) and DirExists(DataDir) then
