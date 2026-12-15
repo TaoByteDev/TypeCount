@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-打字统计 TypeCount  v1.4.4
+打字统计 TypeCount  v1.4.5
 ----------------
 后台静默监听全局按键（中文、英文、数字、符号、表情面板全都算），
 每 5 秒把增量落盘，每晚 22:00 弹出「今天打了多少」。
@@ -28,7 +28,7 @@ import threading
 import time
 import traceback
 
-VERSION = "1.4.4"
+VERSION = "1.4.5"
 
 REPORT_HOUR = int(os.environ.get("TYPECOUNT_REPORT_HOUR", "22"))
 FLUSH_SEC = 5.0
@@ -127,6 +127,9 @@ LOG_FILE = os.path.join(DATA_DIR, "error.log")
 PID_FILE = os.path.join(DATA_DIR, "daemon.pid")
 # 设置与单实例锁：v1.4.4 新增。settings.json 与 stats.json 分开，统计文件格式不动。
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
+# v1.4.5 安全整改 R2：保留上一份可解析的设置副本，写坏/半截写时能回滚，
+# 不至于把用户的开关偷偷恢复成默认值。
+SETTINGS_BAK = SETTINGS_FILE + ".bak"
 INSTANCE_LOCK_FILE = os.path.join(DATA_DIR, "instance.lock")
 
 # 日志超过这个大小就滚一份 error.log.1（只留一份旧档），避免一年下来涨成几十 MB
@@ -145,6 +148,8 @@ DEFAULT_SETTINGS = {"settings_version": SETTINGS_VERSION,
                     "collect_apps": True,
                     "privacy_notice_version": 0}
 _SETTINGS_CACHE = [None]
+# 这次设置是从哪儿读来的："file" / "backup" / "default"(首次) / "corrupt"(坏且无备份)
+SETTINGS_LOAD_SOURCE = ["unloaded"]
 
 PRIVACY_NOTICE_TEXT = (
     "TypeCount 只统计按键次数，不记录任何字符内容。\n\n"
@@ -278,7 +283,8 @@ def harden_data_dir(d=None):
     files_ok = True
     for name in ("stats.json", "stats.json.tmp", "error.log", "error.log.1",
                  "daemon.pid", "daemon.pid.tmp",
-                 "settings.json", "settings.json.tmp", "instance.lock"):
+                 "settings.json", "settings.json.tmp", "settings.json.bak",
+                 "instance.lock"):
         p = os.path.join(d, name)
         if os.path.exists(p):
             if not _icacls_grant_cut(icacls, p, file_ace):
@@ -915,25 +921,60 @@ RESOLVE_THREAD = [None]
 KEY_MONO = [0.0]            # 最近一次按键的 monotonic 时间，给健康监控用
 
 
-def load_settings(force=False):
-    """读 settings.json。
+def _read_settings_file(path):
+    """读一个设置文件。返回 (data, ok)。ok=False 表示文件坏到不能用。"""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return None, None                        # 不存在：既不是坏，也不是好
+    if size > SETTINGS_MAX_BYTES:
+        log_error("%s 体积异常，不作数" % os.path.basename(path))
+        return None, False
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            raw = json.load(f)
+    except Exception:
+        log_error("%s 解析失败" % os.path.basename(path))
+        return None, False
+    if not isinstance(raw, dict):
+        log_error("%s 结构不是对象" % os.path.basename(path))
+        return None, False
+    return _clean_settings(raw), True
 
-    文件不存在 / 解析失败 / 体积异常都退回默认值，绝不让设置问题挡住统计。
+
+def load_settings(force=False):
+    """读 settings.json，坏了先退 .bak，再坏才退默认值。
+
+    v1.4.5 安全整改 R2：
+    - 主文件坏掉但 .bak 可用 → 用 .bak（一次写坏不该把用户的开关清掉）；
+    - 两个都坏 / 都被删光 → 用默认值，但 **关掉应用名采集**（失败时向隐私
+      一侧倒，宁可少收一点也不多收），并把来源标成 "corrupt"；
+    - 文件本来就不存在（首次运行）→ 默认值，来源 "default"。
+
     结果缓存在 _SETTINGS_CACHE，钩子回调里只查缓存，不做磁盘 IO。
     """
     if _SETTINGS_CACHE[0] is not None and not force:
         return dict(_SETTINGS_CACHE[0])
-    data = dict(DEFAULT_SETTINGS)
-    try:
-        if os.path.getsize(SETTINGS_FILE) <= SETTINGS_MAX_BYTES:
-            with open(SETTINGS_FILE, "r", encoding="utf-8-sig") as f:
-                data = _clean_settings(json.load(f))
+
+    data, ok = _read_settings_file(SETTINGS_FILE)
+    if ok:
+        SETTINGS_LOAD_SOURCE[0] = "file"
+    elif ok is None:
+        # 主文件根本不存在：按首次运行处理。这里**不去翻 .bak**，
+        # 否则用户手动删掉设置想恢复默认，重启后又被备份拽回旧值。
+        SETTINGS_LOAD_SOURCE[0] = "default"
+        data = dict(DEFAULT_SETTINGS)
+    else:
+        bak, bak_ok = _read_settings_file(SETTINGS_BAK)
+        if bak_ok:
+            data = bak
+            SETTINGS_LOAD_SOURCE[0] = "backup"
+            log_error("settings.json 不可用，已回滚到 settings.json.bak")
         else:
-            log_error("settings.json 体积异常，按默认设置运行")
-    except OSError:
-        pass                          # 不存在：首次运行
-    except Exception:
-        log_error("settings.json 解析失败，按默认设置运行")
+            data = dict(DEFAULT_SETTINGS)
+            data["collect_apps"] = False         # 失败时向隐私一侧倒
+            SETTINGS_LOAD_SOURCE[0] = "corrupt"
+            log_error("settings.json 与 .bak 都不可用，应用名采集按关闭处理")
     _SETTINGS_CACHE[0] = dict(data)
     return dict(data)
 
@@ -952,7 +993,13 @@ def _clean_settings(raw):
 
 
 def save_settings(s):
-    """原子写 settings.json（tmp → fsync → replace），路径同样防符号链接。"""
+    """原子写 settings.json（tmp → fsync → replace），路径同样防符号链接。
+
+    v1.4.5 安全整改 R2：
+    - 覆盖前把当前能解析的 settings.json 留一份 .bak，写坏可回滚；
+    - replace 之后尽力 fsync 目录，减少断电后目录项半截；
+    - 任何一步失败都不动已有的 settings.json，返回 False 让调用方回滚 UI。
+    """
     clean = _clean_settings(s)
     try:
         ensure_data_dir()
@@ -964,8 +1011,30 @@ def save_settings(s):
             f.write(json.dumps(clean, ensure_ascii=False, sort_keys=True).encode("utf-8"))
             f.flush()
             os.fsync(f.fileno())
+        # 覆盖前留底：只有「当前文件确实能解析」才当作可回滚的旧版本
+        try:
+            if os.path.exists(SETTINGS_FILE):
+                old, old_ok = _read_settings_file(SETTINGS_FILE)
+                if old_ok:
+                    _clear_tmp(SETTINGS_BAK)
+                    with open(SETTINGS_BAK, "wb") as bf:
+                        bf.write(json.dumps(old, ensure_ascii=False,
+                                            sort_keys=True).encode("utf-8"))
+                        bf.flush()
+                        os.fsync(bf.fileno())
+        except Exception:
+            log_error("设置备份写入失败，继续保存主文件")
         os.replace(tmp, SETTINGS_FILE)
+        try:
+            dfd = os.open(DATA_DIR, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except Exception:
+            pass                                  # Windows 上目录 fsync 常不可用，尽力而为
         _SETTINGS_CACHE[0] = dict(clean)
+        SETTINGS_LOAD_SOURCE[0] = "file"
         return True
     except Exception:
         log_error("设置保存失败")
@@ -2068,6 +2137,7 @@ def stable_tag(s):
 MUTEX_HANDLE = [None]
 INSTANCE_LOCK = [None]
 INSTANCE_FAIL_REASON = [""]
+INSTANCE_ATEXIT_REGISTERED = False   # atexit 只注册一次，重复调用不叠回调
 
 GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
@@ -2086,6 +2156,10 @@ def _acquire_instance_lock():
     v1.4.4 安全整改 M-1：`Local\\` 互斥量是按登录会话隔离的，控制台 + RDP
     两个会话各起一份不会互相看见，两份都会写同一份 stats.json。文件句柄没有
     这个限制，而且进程一死系统就释放，不会留死锁。
+
+    v1.4.5 安全整改 R2：句柄校验收严（0 和 INVALID_HANDLE_VALUE 都算失败）。
+    本进程已经持锁时这里会照常失败（OpenProcess/共享冲突），但不会动已有句柄，
+    所以重复调用不会把自己的锁放掉——单实例守卫在更上层已经先挡住了重入。
     """
     try:
         os.makedirs(DATA_DIR, exist_ok=True)
@@ -2132,17 +2206,27 @@ def single_instance_guard():
     INSTANCE_FAIL_REASON）。CreateMutexW 失败（名字被占成别的对象、资源不足）
     不再当作「正常」——退到锁文件判定，锁文件也拿不到就明确返回 None，
     调用方必须拒绝启动。
+
+    v1.4.5 安全整改 R2：同一进程重复调用时不再新建任何句柄（以前第二次会
+    再建一个互斥量句柄再关掉，极端情况下会把自己的旧句柄覆盖掉），直接按
+    「本进程已经有一份在跑」返回 None，既不泄漏也不会误放别人的锁。
     """
+    global INSTANCE_ATEXIT_REGISTERED
+    if MUTEX_HANDLE[0] or INSTANCE_LOCK[0]:
+        INSTANCE_FAIL_REASON[0] = "same-session"
+        return None
+
     INSTANCE_FAIL_REASON[0] = ""
     tag = stable_tag(DATA_DIR.lower())
     name = "Local\\TypeCount_%s" % tag
     ctypes.set_last_error(0)
     h = kernel32.CreateMutexW(None, False, name)
     err = ctypes.get_last_error()
-    if not h:
+    if not h or h == INVALID_HANDLE_VALUE:
         # v1.4.4 安全整改 L-2：这里以前直接当成成功，等于单实例守卫静默失效
         log_error("CreateMutexW 失败 err=%d，改用 instance.lock 判定单实例" % err)
         mutex_ok = False
+        h = None
     elif err == 183:
         # 已经有同名实例：把自己的句柄关掉再返回，避免句柄泄漏
         try:
@@ -2165,8 +2249,10 @@ def single_instance_guard():
         INSTANCE_FAIL_REASON[0] = "other-session"
         return None
 
-    import atexit
-    atexit.register(_release_mutex)
+    if not INSTANCE_ATEXIT_REGISTERED:
+        import atexit
+        atexit.register(_release_mutex)
+        INSTANCE_ATEXIT_REGISTERED = True
     return MUTEX_HANDLE[0] or INSTANCE_LOCK[0]
 
 
@@ -2177,6 +2263,17 @@ PUMP_READY = threading.Event()
 PING_EVENT = threading.Event()
 REHOOK_EVENT = threading.Event()
 REHOOK_OK = [None]
+# v1.4.5 安全整改 R2：并发保护。
+# HOOK_LIFECYCLE_LOCK 串起 start/stop/restart，避免健康线程和退出流程同时起两个 pump；
+# REHOOK_LOCK 让两次重装请求排队，不会互相抢 REHOOK_OK 这个单槽；
+# PING_LOCK 避免两次心跳互相清掉对方的等待事件。
+HOOK_LIFECYCLE_LOCK = threading.RLock()
+REHOOK_LOCK = threading.Lock()
+PING_LOCK = threading.Lock()
+HOOK_REHOOK_COUNT = [0]         # 累计成功重装次数
+HOOK_REHOOK_FAIL = [0]          # 累计重装失败次数（含旧钩子摘不掉）
+PUMP_RESTARTS = [0]             # pump 线程被重建次数
+HOOK_CLOSING = [False]          # 程序正在收尾：之后的 start/restart 一律拒绝
 
 
 def _system_input_tick():
@@ -2192,13 +2289,24 @@ def _system_input_tick():
 
 
 def _install_hook_here():
-    """在当前线程装钩。只能在 pump 线程里调用。返回是否成功。"""
-    try:
-        if HOOK_HANDLE[0]:
-            user32.UnhookWindowsHookEx(HOOK_HANDLE[0])
-            HOOK_HANDLE[0] = None
-    except Exception:
-        log_error()
+    """在当前线程装钩。只能在 pump 线程里调用。返回是否成功。
+
+    v1.4.5 安全整改 R2：旧钩子摘不掉时**不装新钩**。以前不管摘没摘成功都继续装，
+    结果两个钩子同时挂在链上，每个键被数两遍（数据直接翻倍）。
+    """
+    old = HOOK_HANDLE[0]
+    if old:
+        try:
+            removed = bool(user32.UnhookWindowsHookEx(old))
+        except Exception:
+            removed = False
+            log_error()
+        if not removed:
+            HOOK_ERR[0] = ctypes.get_last_error()
+            log_error("旧钩子摘除失败 err=%d，放弃本次重装（避免双钩重复计数）" % HOOK_ERR[0])
+            HOOK_REHOOK_FAIL[0] += 1
+            return False
+        HOOK_HANDLE[0] = None
     ctypes.set_last_error(0)
     h = user32.SetWindowsHookExW(WH_KEYBOARD_LL, HOOK_REF[0],
                                  kernel32.GetModuleHandleW(None), 0)
@@ -2211,28 +2319,47 @@ def _install_hook_here():
 
 
 def request_rehook(timeout=3.0):
-    """让 pump 线程原地重装钩子。返回是否装成功。"""
+    """让 pump 线程原地重装钩子。返回是否装成功。
+
+    v1.4.5 安全整改 R2：整段加 REHOOK_LOCK。健康线程和界面线程同时想重装时，
+    第二个请求会等第一个出结果再发自己的，不会出现「A 等的事件被 B 的结果满足」。
+    """
+    if HOOK_CLOSING[0]:
+        return False
     tid = PUMP_TID[0]
     if not tid:
         return False
-    REHOOK_OK[0] = None
-    REHOOK_EVENT.clear()
-    if not user32.PostThreadMessageW(tid, WM_REHOOK, 0, 0):
-        return False
-    if not REHOOK_EVENT.wait(timeout):
-        return False
-    return bool(REHOOK_OK[0])
+    with REHOOK_LOCK:
+        if not PUMP_TID[0]:                       # 排队期间 pump 可能已经退出
+            return False
+        REHOOK_OK[0] = None
+        REHOOK_EVENT.clear()
+        if not user32.PostThreadMessageW(tid, WM_REHOOK, 0, 0):
+            return False
+        if not REHOOK_EVENT.wait(timeout):
+            HOOK_REHOOK_FAIL[0] += 1
+            log_error("重装请求超时（pump 线程没回应）")
+            return False
+        ok = bool(REHOOK_OK[0])
+        if ok:
+            HOOK_REHOOK_COUNT[0] += 1
+        else:
+            HOOK_REHOOK_FAIL[0] += 1
+        return ok
 
 
 def ping_pump(timeout=2.0):
     """给 pump 线程发一次心跳，问它还活着吗。"""
+    if HOOK_CLOSING[0]:
+        return False
     tid = PUMP_TID[0]
     if not tid:
         return False
-    PING_EVENT.clear()
-    if not user32.PostThreadMessageW(tid, WM_PING, 0, 0):
-        return False
-    return PING_EVENT.wait(timeout)
+    with PING_LOCK:
+        PING_EVENT.clear()
+        if not user32.PostThreadMessageW(tid, WM_PING, 0, 0):
+            return False
+        return PING_EVENT.wait(timeout)
 
 
 def start_hook(before_loop=None):
@@ -2288,8 +2415,10 @@ def start_hook(before_loop=None):
             # 顺序不能反：先摘钩子，再拆托盘，最后把线程号清掉
             try:
                 if HOOK_HANDLE[0]:
-                    user32.UnhookWindowsHookEx(HOOK_HANDLE[0])
-                    HOOK_HANDLE[0] = None
+                    if user32.UnhookWindowsHookEx(HOOK_HANDLE[0]):
+                        HOOK_HANDLE[0] = None
+                    else:
+                        log_error("退出时钩子摘除失败 err=%d" % ctypes.get_last_error())
             except Exception:
                 log_error()
             try:
@@ -2299,11 +2428,23 @@ def start_hook(before_loop=None):
                 log_error()
             PUMP_TID[0] = 0
             PUMP_READY.clear()
+            # v1.4.5：pump 走了就把所有等着的人叫醒，别让他们干等超时
+            # （退出时正好有一次重装/心跳在等，否则要白等 3 秒）
+            REHOOK_OK[0] = False
+            REHOOK_EVENT.set()
+            PING_EVENT.set()
 
     th = threading.Thread(target=pump, daemon=True, name="hooked-pump")
-    PUMP_THREAD[0] = th
-    PUMP_READY.clear()
-    th.start()
+    with HOOK_LIFECYCLE_LOCK:
+        if HOOK_CLOSING[0]:
+            return False
+        alive = PUMP_THREAD[0]
+        if alive is not None and alive.is_alive():
+            # 已经有一个 pump 在跑：不要再起第二个（两个钩子会把键数两遍）
+            return True
+        PUMP_THREAD[0] = th
+        PUMP_READY.clear()
+        th.start()
     ready.wait(3.0)
     if ok[0]:
         PUMP_READY.set()
@@ -2312,12 +2453,17 @@ def start_hook(before_loop=None):
 
 def stop_hook(timeout=3.0):
     """让 pump 线程退出消息循环并解钩。可重复调用。"""
-    if PUMP_TID[0]:
-        user32.PostThreadMessageW(PUMP_TID[0], WM_QUIT, 0, 0)
-    th = PUMP_THREAD[0]
-    if th is not None and th.is_alive():
-        th.join(timeout)
-    return not (th is not None and th.is_alive())
+    with HOOK_LIFECYCLE_LOCK:
+        th = PUMP_THREAD[0]
+        tid = PUMP_TID[0]
+        if tid:
+            user32.PostThreadMessageW(tid, WM_QUIT, 0, 0)
+        if th is not None and th.is_alive():
+            th.join(timeout)
+        stuck = th is not None and th.is_alive()
+        if not stuck:
+            PUMP_THREAD[0] = None
+        return not stuck
 
 
 # ---------------------------------------------------------------- 监听健康监控
@@ -2325,9 +2471,11 @@ def stop_hook(timeout=3.0):
 HOOK_STALL_SEC = 120.0          # 系统这段时间有输入，但我们一个键都没收到 → 可疑
 HOOK_REHOOK_COOLDOWN = 300.0    # 两次重装之间至少隔这么久，避免来回折腾
 HEALTH_INTERVAL = 10.0
+HOOK_CONFIRM_TICKS = 2          # 连续这么多轮都可疑才真重装，压掉鼠标-only 的误判
 HEALTH_STOP = threading.Event()
 HEALTH_THREAD = [None]
-HEALTH_STATE = {"last_seen": 0, "input_tick": None, "last_action": -1e9}
+HEALTH_STATE = {"last_seen": 0, "input_tick": None, "last_action": -1e9,
+                "suspect": 0, "wrap": 0}
 HEALTH_ON_DEAD = [None]         # pump 心跳连续失败时的回调（由 App 注册，重建托盘）
 
 
@@ -2337,10 +2485,23 @@ def decide_hook_action(now, last_key_mono, seen, last_seen, input_tick,
     """纯函数：根据「系统有没有输入」和「我们有没有计数」判断要不要重装钩子。
 
     返回 "none" / "rehook"。
-    - 系统这段时间没有任何输入（tick 没动）：什么都不做，用户只是没在打字；
-    - 最近 stall 秒内收到过键：钩子是活的；
-    - seen 还在涨：钩子是活的；
-    - 刚重装过（冷却期内）：先不动，避免抖动。
+
+    能判的：
+    - 系统这一轮有输入、我们 stall 秒没收到键、计数也没涨 → 可疑（"rehook"）。
+    - 最近 stall 秒内收到过键 / 计数还在涨 → 钩子活着。
+    - 刚重装过（冷却期内）→ 先不动，避免抖动。
+
+    判不了的（别指望它 100%）：
+    - **区分不了鼠标和键盘**。`GetLastInputInfo` 只给"最近一次输入"，鼠标划过
+      也算输入。用户只动鼠标不打字时这里会显示"可疑"，靠
+      `HOOK_CONFIRM_TICKS` 连续确认 + 冷却期把频率压到最低，重装本身是幂等的，
+      不会弄脏计数。真要精确区分，得自己统计原始输入（`WM_INPUT`），那是另一个
+      量级的改动，不在本版范围。
+    - **完全没键盘输入时永远判不出来**：钩子被摘、用户又一直不打字，从我们的
+      视角和"用户没打字"一模一样。只有下一次真正按键并对不上账才会暴露。
+    - **`GetLastInputInfo` 拿不到时（返回 None）一律不动作**，宁可漏判也不乱重装。
+    - **32 位 tick 回绕**（开机 49.7 天）：这里只做相等/不等比较，从不做
+      `now - tick` 这种减法，所以回绕不会算成"有输入"，也不会算成"没输入"。
     """
     if input_tick is None or last_input_tick is None:
         return "none"
@@ -2356,19 +2517,31 @@ def decide_hook_action(now, last_key_mono, seen, last_seen, input_tick,
 
 
 def health_tick(now=None):
-    """一次健康检查。返回这次做了什么（"none" / "rehook" / "pump-dead"）。"""
+    """一次健康检查。返回这次做了什么："none" / "confirming" / "rehook" / "pump-dead"。"""
     now = time.monotonic() if now is None else now
+    if HOOK_CLOSING[0]:
+        return "none"
     drain_hook_exc_log()
 
     tick = _system_input_tick()
     seen = LISTENER.counters()["seen"]
+    # 32 位 tick 回绕：只比较相等，不做减法，回绕不影响判断；回绕本身记一笔便于排查
+    last_tick = HEALTH_STATE["input_tick"]
+    if last_tick is not None and tick is not None and tick < last_tick:
+        HEALTH_STATE["wrap"] += 1
     action = decide_hook_action(now, KEY_MONO[0], seen, HEALTH_STATE["last_seen"],
-                                tick, HEALTH_STATE["input_tick"],
+                                tick, last_tick,
                                 HEALTH_STATE["last_action"])
     HEALTH_STATE["last_seen"] = seen
     HEALTH_STATE["input_tick"] = tick
 
     if action == "rehook":
+        # 连续 N 轮都可疑才动手：鼠标-only 场景每轮都会"可疑"，
+        # 但真摘钩的场景也会持续可疑，所以只多等一轮，不牺牲召回。
+        HEALTH_STATE["suspect"] += 1
+        if HEALTH_STATE["suspect"] < HOOK_CONFIRM_TICKS:
+            return "confirming"
+        HEALTH_STATE["suspect"] = 0
         HEALTH_STATE["last_action"] = now
         if request_rehook(3.0):
             log_error("钩子长时间收不到按键，已重新安装")
@@ -2376,6 +2549,7 @@ def health_tick(now=None):
             LISTENER.error("钩子重新安装失败")
             log_error("钩子重新安装失败")
         return "rehook"
+    HEALTH_STATE["suspect"] = 0
 
     # 心跳：连续两次失败才判死，避免一次调度延迟就误报
     if PUMP_TID[0] and not ping_pump(1.0) and not ping_pump(1.0):
@@ -2422,9 +2596,20 @@ def stop_health_monitor(timeout=2.0):
 
 
 def restart_hook(before_loop=None):
-    """彻底重启 pump 线程（钩子 + 托盘）。返回是否成功。"""
-    stop_hook()
-    return start_hook(before_loop=before_loop)
+    """彻底重启 pump 线程（钩子 + 托盘）。返回是否成功。
+
+    v1.4.5 安全整改 R2：整段持 HOOK_LIFECYCLE_LOCK，健康线程和界面线程同时
+    要求重建时只会串行执行一次；程序已经在收尾（HOOK_CLOSING）时直接拒绝，
+    不会在退出过程中又冒出新的钩子和托盘。
+    """
+    with HOOK_LIFECYCLE_LOCK:
+        if HOOK_CLOSING[0]:
+            return False
+        if not stop_hook():
+            log_error("旧 pump 线程没停下，放弃重建")
+            return False
+        PUMP_RESTARTS[0] += 1
+        return start_hook(before_loop=before_loop)
 
 
 def run_daemon():
@@ -2461,6 +2646,7 @@ def run_daemon():
             _maybe_report(store)
     finally:
         _remove_pid()
+        HOOK_CLOSING[0] = True          # 先关门：之后的 start/restart/rehook 一律拒绝
         stop_health_monitor()
         stop_hook()
         stop_app_resolver()
@@ -2635,6 +2821,7 @@ class App(object):
         """半启动时的兜底收尾，重复调用无副作用。"""
         LISTENER.set(ST_QUIT)
         self.flush_stop.set()
+        HOOK_CLOSING[0] = True
         stop_health_monitor()
         stop_hook()
         stop_app_resolver()
@@ -2871,6 +3058,7 @@ class App(object):
         self.quitting = True
         LISTENER.set(ST_QUIT)
         self.flush_stop.set()
+        HOOK_CLOSING[0] = True              # 收尾闸：不再允许新的重装/重启
         if self.flusher is not None and self.flusher.is_alive():
             self.flusher.join(3.0)
         try:

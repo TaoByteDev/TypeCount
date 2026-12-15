@@ -18,7 +18,11 @@ $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
 $logDir = Join-Path $root "docs"
-$log = Join-Path $logDir ("打包日志-v1.4.1-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".txt")
+
+# 0) 版本先读出来：日志文件名要用真实版本，不能写死（v1.4.5 整改 R2）
+$src = Get-Content (Join-Path $root "typecount.py") -Raw -Encoding utf8
+if ($src -match '(?m)^VERSION = "([^"]+)"') { $ver = $Matches[1] } else { throw "读不到 VERSION" }
+$log = Join-Path $logDir ("打包日志-v" + $ver + "-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".txt")
 New-Item -ItemType Directory -Force $logDir | Out-Null
 
 function Log($msg) {
@@ -35,8 +39,6 @@ if (-not (Test-Path $Python)) { throw "找不到 Python: $Python" }
 
 # 0) 语法与版本
 Log "-- 版本检查"
-$src = Get-Content (Join-Path $root "typecount.py") -Raw -Encoding utf8
-if ($src -match '(?m)^VERSION = "([^"]+)"') { $ver = $Matches[1] } else { throw "读不到 VERSION" }
 Log "typecount.py VERSION = $ver"
 
 # v1.4.4 安全整改 M-4：三处版本号必须完全一致，否则直接停，不允许打出「对不上号」的包
@@ -52,7 +54,10 @@ if (($issVer -ne $ver) -or ($viVer -ne $ver) -or ($viTuple -ne $wantTuple)) {
 Log "VERSION-CONSISTENT py=$ver iss=$issVer version_info=$viVer filevers=$viTuple"
 
 # 0.5) 测试关卡：默认必须跑；只有显式 -SkipTests 才跳过，且留 SKIPPED 标记
+# 任何一套失败（rc!=0 / 超时 / 输出里没有 ALL EXPECTED）都会 throw，打包就此停下。
 $suites = @(
+    @{ Name = "security_r1_test"; Args = @("tests\security_r1_test.py") },
+    @{ Name = "security_r2_test"; Args = @("tests\security_r2_test.py") },
     @{ Name = "concurrency_test"; Args = @("tests\concurrency_test.py") },
     @{ Name = "ui_test"; Args = @("tests\ui_test.py") },
     @{ Name = "tray_test"; Args = @("tests\tray_test.py") },
@@ -65,6 +70,7 @@ $suites = @(
     @{ Name = "security_fix_test"; Args = @("tests\security_fix_test.py") },
     @{ Name = "packaging_test"; Args = @("tests\packaging_test.py") },
     @{ Name = "privacy_test"; Args = @("tests\privacy_test.py") },
+    @{ Name = "robustness_test"; Args = @("tests\robustness_test.py") },
     @{ Name = "soak_test"; Args = @("tests\soak_test.py", "--minutes", "1") }
 )
 $testFail = @()
