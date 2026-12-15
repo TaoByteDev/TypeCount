@@ -1,9 +1,9 @@
-; TypeCount 安装程序（Inno Setup 6）
+﻿; TypeCount 安装程序（Inno Setup 6）
 ; 目标：单文件 Setup，默认装到当前用户目录，全程不需要管理员权限。
 ; 不联网、不加自更新、不写安装目录里的统计数据。
 
 #define MyAppName "TypeCount"
-#define MyAppVersion "1.4.1"
+#define MyAppVersion "1.4.4"
 #define MyAppPublisher "TaoByteDev"
 #define MyAppExeName "TypeCount.exe"
 

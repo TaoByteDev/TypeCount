@@ -41,6 +41,16 @@ Case "T1 非提升会话" $medium ("medium integrity=" + $medium)
 # ---------- T2 包完整性 ----------
 $sha = (Get-FileHash $setup -Algorithm SHA256).Hash
 Say ("SHA-256 = $sha")
+# v1.4.4：安装包旁边必须有 .sha256，且内容与当前文件一致，否则校验信息形同虚设
+$shaFile = "$setup.sha256"
+$shaOk = $false
+if (Test-Path $shaFile) {
+    $declared = ((Get-Content $shaFile -Raw) -split '\s+')[0].ToUpper()
+    $shaOk = ($declared -eq $sha)
+    Case "T2 安装包 SHA-256 一致性" $shaOk ("declared=$declared actual=$sha")
+} else {
+    Case "T2 安装包 SHA-256 一致性" $false ("缺少 $shaFile")
+}
 $bytes = [System.IO.File]::ReadAllBytes($setup)
 $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
 $asInvoker = $ascii.Contains("asInvoker")

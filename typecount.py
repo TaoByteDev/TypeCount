@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-打字统计 TypeCount  v1.4.1
+打字统计 TypeCount  v1.4.4
 ----------------
 后台静默监听全局按键（中文、英文、数字、符号、表情面板全都算），
 每 5 秒把增量落盘，每晚 22:00 弹出「今天打了多少」。
@@ -28,7 +28,7 @@ import threading
 import time
 import traceback
 
-VERSION = "1.4.1"
+VERSION = "1.4.4"
 
 REPORT_HOUR = int(os.environ.get("TYPECOUNT_REPORT_HOUR", "22"))
 FLUSH_SEC = 5.0
@@ -45,6 +45,14 @@ WM_SYSKEYDOWN = 0x0104
 VK_BACK = 0x08
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
+# 线程内部消息（PostThreadMessageW）：pump 线程心跳 / 重新装钩
+WM_PING = 0x8001
+WM_REHOOK = 0x8002
+
+
+class LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wt.UINT), ("dwTime", wt.DWORD)]
+
 LRESULT = ctypes.c_ssize_t
 HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wt.WPARAM, wt.LPARAM)
 
@@ -57,6 +65,8 @@ user32.GetForegroundWindow.restype = wt.HWND
 user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
 user32.GetMessageW.restype = ctypes.c_int      # 必须是有符号：-1 表示出错
 user32.GetMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT]
+user32.GetLastInputInfo.argtypes = [ctypes.POINTER(LASTINPUTINFO)]
+user32.GetLastInputInfo.restype = wt.BOOL
 
 # 64 位下必须显式声明句柄返回值，否则默认 int 会把指针截断
 kernel32.GetModuleHandleW.restype = ctypes.c_void_p
@@ -115,11 +125,35 @@ DATA_DIR = data_dir()
 DATA_FILE = os.path.join(DATA_DIR, "stats.json")
 LOG_FILE = os.path.join(DATA_DIR, "error.log")
 PID_FILE = os.path.join(DATA_DIR, "daemon.pid")
+# 设置与单实例锁：v1.4.4 新增。settings.json 与 stats.json 分开，统计文件格式不动。
+SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
+INSTANCE_LOCK_FILE = os.path.join(DATA_DIR, "instance.lock")
 
 # 日志超过这个大小就滚一份 error.log.1（只留一份旧档），避免一年下来涨成几十 MB
 LOG_MAX_BYTES = 1024 * 1024
 # stats.json 超过这个大小直接不加载：正常一年也就几十 KB，这么大基本是被写坏了
 DATA_MAX_BYTES = 16 * 1024 * 1024
+# settings.json 只是几个开关，正常几百字节；超过这个上限按默认设置跑
+SETTINGS_MAX_BYTES = 64 * 1024
+
+SETTINGS_VERSION = 1
+PRIVACY_NOTICE_VERSION = 1
+
+# collect_apps=True 与 v1.4.3 之前的默认行为一致，升级不会改用户既有数据口径；
+# privacy_notice_version=0 表示这次构建还没给用户看过隐私说明。
+DEFAULT_SETTINGS = {"settings_version": SETTINGS_VERSION,
+                    "collect_apps": True,
+                    "privacy_notice_version": 0}
+_SETTINGS_CACHE = [None]
+
+PRIVACY_NOTICE_TEXT = (
+    "TypeCount 只统计按键次数，不记录任何字符内容。\n\n"
+    "· 会记录：按键次数、退格次数、每小时分布、活跃时长\n"
+    "· 可选记录：前台程序的可执行文件名（例如 chrome），用来显示「在哪个程序里打得多」\n"
+    "· 不记录：输入的文字、窗口标题、剪贴板、密码\n"
+    "· 不联网：所有数据只存在本机的数据目录\n\n"
+    "不想保留程序名，可以在主界面取消勾选「记录前台程序名」；"
+    "历史里的程序名可以用 --forget-apps 清除。")
 
 
 def _handle_created_epoch(h):
@@ -243,7 +277,8 @@ def harden_data_dir(d=None):
     dir_ok = _icacls_grant_cut(icacls, d, dir_ace)
     files_ok = True
     for name in ("stats.json", "stats.json.tmp", "error.log", "error.log.1",
-                 "daemon.pid", "daemon.pid.tmp"):
+                 "daemon.pid", "daemon.pid.tmp",
+                 "settings.json", "settings.json.tmp", "instance.lock"):
         p = os.path.join(d, name)
         if os.path.exists(p):
             if not _icacls_grant_cut(icacls, p, file_ace):
@@ -287,6 +322,9 @@ def _write_pid():
             return False
         body = "%d\n%d" % (os.getpid(), int(created))
         tmp = PID_FILE + ".tmp"
+        if not _clear_tmp(tmp):
+            log_error("_write_pid: pid 临时文件清理失败")
+            return False
         with open(tmp, "w", encoding="ascii") as f:
             f.write(body)
         os.replace(tmp, PID_FILE)
@@ -686,6 +724,30 @@ def today_key():
     return dt.date.today().isoformat()
 
 
+def _clear_tmp(path):
+    """清掉上一次残留的临时文件，绝不跟随符号链接/目录联接。
+
+    v1.4.4 安全整改 L-1：`open(tmp, "w")` 会跟随已存在的链接。数据目录里只要
+    预置一个 `stats.json.tmp` 指向别的文件，一次保存就能把那个文件的内容改成
+    JSON。所以写之前先把「目录项本身」删掉——普通文件 os.remove，目录/联接
+    os.rmdir，都只动链接，不动链接指向的目标。
+    """
+    try:
+        os.lstat(path)
+    except OSError:
+        return True                 # 不存在，正常起步
+    try:
+        os.remove(path)             # 普通文件 / 符号链接：删的是链接本身
+        return True
+    except OSError:
+        pass
+    try:
+        os.rmdir(path)              # 目录联接：RemoveDirectory 只摘链接，不碰目标内容
+        return True
+    except OSError:
+        return False
+
+
 class Store:
     def __init__(self):
         # RLock：save() 会在已持锁的临界区里被调用（flush / 标记报告已弹）
@@ -761,6 +823,9 @@ class Store:
             try:
                 ensure_data_dir()
                 tmp = DATA_FILE + ".tmp"
+                if not _clear_tmp(tmp):
+                    log_error("stats 临时文件清理失败（可能有链接或占用），本次不落盘")
+                    return False
                 with open(tmp, "w", encoding="utf-8") as f:
                     json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
                     f.flush()
@@ -836,18 +901,150 @@ def cur_hour():
     return _hour_cache[0]
 
 
-_fg = [None, None]          # [hwnd, label] 前台窗口缓存
+_fg = [None, None]          # [hwnd, label] 前台窗口缓存（_resolve_app 内部查重用）
 _app_cache = {}
+
+# v1.4.4 安全整改 M-2：钩子回调只记「前台窗口变了」，解析进程名改由独立线程做。
+# 回调里只剩 GetForegroundWindow + 一次队列 put，不再 OpenProcess、不写磁盘。
+FG_HWND = [0]               # 上一次见过的前台窗口
+APP_LABELS = {}             # hwnd -> 程序名，只由解析线程写、回调线程读（dict 读写在 GIL 下安全）
+RESOLVE_QUEUE = queue.Queue(maxsize=64)
+RESOLVE_DROPPED = [0]
+RESOLVE_STOP = threading.Event()
+RESOLVE_THREAD = [None]
+KEY_MONO = [0.0]            # 最近一次按键的 monotonic 时间，给健康监控用
+
+
+def load_settings(force=False):
+    """读 settings.json。
+
+    文件不存在 / 解析失败 / 体积异常都退回默认值，绝不让设置问题挡住统计。
+    结果缓存在 _SETTINGS_CACHE，钩子回调里只查缓存，不做磁盘 IO。
+    """
+    if _SETTINGS_CACHE[0] is not None and not force:
+        return dict(_SETTINGS_CACHE[0])
+    data = dict(DEFAULT_SETTINGS)
+    try:
+        if os.path.getsize(SETTINGS_FILE) <= SETTINGS_MAX_BYTES:
+            with open(SETTINGS_FILE, "r", encoding="utf-8-sig") as f:
+                data = _clean_settings(json.load(f))
+        else:
+            log_error("settings.json 体积异常，按默认设置运行")
+    except OSError:
+        pass                          # 不存在：首次运行
+    except Exception:
+        log_error("settings.json 解析失败，按默认设置运行")
+    _SETTINGS_CACHE[0] = dict(data)
+    return dict(data)
+
+
+def _clean_settings(raw):
+    out = dict(DEFAULT_SETTINGS)
+    if not isinstance(raw, dict):
+        return out
+    flag = raw.get("collect_apps", True)
+    out["collect_apps"] = flag if isinstance(flag, bool) else True
+    out["privacy_notice_version"] = _safe_int(raw.get("privacy_notice_version", 0),
+                                              0, 10 ** 6)
+    out["settings_version"] = _safe_int(raw.get("settings_version", SETTINGS_VERSION),
+                                        0, 10 ** 6)
+    return out
+
+
+def save_settings(s):
+    """原子写 settings.json（tmp → fsync → replace），路径同样防符号链接。"""
+    clean = _clean_settings(s)
+    try:
+        ensure_data_dir()
+        tmp = SETTINGS_FILE + ".tmp"
+        if not _clear_tmp(tmp):
+            log_error("设置临时文件清理失败，本次不保存设置")
+            return False
+        with open(tmp, "wb") as f:
+            f.write(json.dumps(clean, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, SETTINGS_FILE)
+        _SETTINGS_CACHE[0] = dict(clean)
+        return True
+    except Exception:
+        log_error("设置保存失败")
+        return False
+
+
+def apps_enabled(settings=None):
+    """是否记录前台程序名。环境变量优先级最高，方便脚本一键关死。"""
+    if os.environ.get("TYPECOUNT_NO_APPS", "").strip().lower() in (
+            "1", "true", "yes", "on"):
+        return False
+    s = settings if settings is not None else load_settings()
+    return bool(s.get("collect_apps", True))
 
 
 def apps_disabled():
-    """TYPECOUNT_NO_APPS=1 时完全不查前台程序名，只统计次数。
+    """兼容旧调用：等价于 not apps_enabled()。"""
+    return not apps_enabled()
 
-    这条开关是给「连程序名都不想留」的人用的：设了之后钩子里一次
-    GetForegroundWindow 都不调，apps 字段永远是空的。
-    """
-    return os.environ.get("TYPECOUNT_NO_APPS", "").strip().lower() in (
-        "1", "true", "yes", "on")
+
+def privacy_notice_pending(settings=None):
+    s = settings if settings is not None else load_settings()
+    return _safe_int(s.get("privacy_notice_version", 0)) < PRIVACY_NOTICE_VERSION
+
+
+def ack_privacy_notice():
+    s = load_settings()
+    s["privacy_notice_version"] = PRIVACY_NOTICE_VERSION
+    return save_settings(s)
+
+
+def queue_app_resolve(hwnd):
+    """钩子回调里调用：只入队，不做任何耗时操作。队列满了直接丢，计数不受影响。"""
+    try:
+        RESOLVE_QUEUE.put_nowait(hwnd)
+        return True
+    except queue.Full:
+        RESOLVE_DROPPED[0] += 1
+        return False
+
+
+def resolve_pending_one(timeout=1.0):
+    """解析线程调用：取一个 hwnd，查出程序名塞进 APP_LABELS。"""
+    try:
+        hwnd = RESOLVE_QUEUE.get(timeout=timeout)
+    except queue.Empty:
+        return None
+    label = None
+    try:
+        label = _resolve_app(hwnd)
+    except Exception:
+        label = None
+    if len(APP_LABELS) > 200:
+        APP_LABELS.clear()
+    APP_LABELS[hwnd] = label
+    return label
+
+
+def _resolver_loop():
+    while not RESOLVE_STOP.is_set():
+        resolve_pending_one(0.5)
+
+
+def start_app_resolver():
+    if RESOLVE_THREAD[0] is not None and RESOLVE_THREAD[0].is_alive():
+        return True
+    RESOLVE_STOP.clear()
+    th = threading.Thread(target=_resolver_loop, daemon=True, name="app-resolver")
+    RESOLVE_THREAD[0] = th
+    th.start()
+    return True
+
+
+def stop_app_resolver(timeout=2.0):
+    RESOLVE_STOP.set()
+    th = RESOLVE_THREAD[0]
+    if th is not None and th.is_alive():
+        th.join(timeout)
+    return not (th is not None and th.is_alive())
 
 
 def app_label(exe):
@@ -986,23 +1183,26 @@ LISTENER = ListenerState()
 
 
 def on_key(vk):
-    """钩子回调里跑的函数：只做整数运算和一次取窗口，绝不碰磁盘。
+    """钩子回调里跑的函数：只做整数运算、一次取窗口、一次入队，绝不碰磁盘。
 
-    耗时的那部分（解析前台进程名）放在锁外面，锁里只剩几条整数自增，
-    持锁时间以纳秒计，不会卡住打字，也不会让落盘线程等太久。
+    v1.4.4 安全整改 M-2：以前前台窗口变化时会在这里同步 OpenProcess 解析程序名，
+    解析慢或系统卡顿时会顶到系统的 LowLevelHooksTimeout，钩子被系统静默摘掉、
+    而界面还显示「正在监听」。现在解析交给 app-resolver 线程，这里只把 hwnd
+    丢进队列，并立刻从 APP_LABELS 里取现成的名字（没有就先不记程序名）。
     """
     lbl = None
     # 暂停判断放在最前面：暂停期间连前台窗口都不查，省得白费力气
     if not LISTENER.admit():
         return
+    KEY_MONO[0] = time.monotonic()
     # 只取前台进程的可执行文件名，绝不取窗口标题、绝不取输入内容
-    if not apps_disabled():
+    if apps_enabled():
         try:
             hw = user32.GetForegroundWindow()
-            if hw != _fg[0]:
-                _fg[0] = hw
-                _fg[1] = _resolve_app(hw)
-            lbl = _fg[1]
+            if hw != FG_HWND[0]:
+                FG_HWND[0] = hw
+                queue_app_resolve(hw)      # 只入队，解析在别的线程
+            lbl = APP_LABELS.get(hw)
         except Exception:
             lbl = None
     h = cur_hour()
@@ -1022,9 +1222,19 @@ HOOK_REF = [None]
 HOOK_HANDLE = [None]
 HOOK_ERR = [0]
 # 钩子回调里的异常次数：以前是一句 except: pass，回调炸了没人知道，表现是
-# 「程序在跑但完全不计数」。现在保留吞异常（不能让它冒到系统回调外层），
-# 但计数 + 限流写进 error.log，出问题能查。
+# 「程序在跑但完全不计数」。v1.4.4 起回调里连日志都不写（写盘会把回调拖长，
+# 反而更容易被系统摘钩），只累计次数并置脏标记，由健康监控线程落日志。
 HOOK_EXC = [0]
+HOOK_EXC_DIRTY = [0]
+
+
+def drain_hook_exc_log():
+    """把回调里攒下的异常次数写成日志。只允许非回调线程调用。"""
+    if not HOOK_EXC_DIRTY[0]:
+        return False
+    HOOK_EXC_DIRTY[0] = 0
+    log_error("钩子回调异常（累计第 %d 次），该次按键已跳过" % HOOK_EXC[0])
+    return True
 
 
 def _hook_proc(nCode, wParam, lParam):
@@ -1034,8 +1244,7 @@ def _hook_proc(nCode, wParam, lParam):
             on_key(int(kb.vkCode))
     except Exception:
         HOOK_EXC[0] += 1
-        if HOOK_EXC[0] == 1 or HOOK_EXC[0] % 1000 == 0:
-            log_error("钩子回调异常（累计第 %d 次），该次按键已跳过" % HOOK_EXC[0])
+        HOOK_EXC_DIRTY[0] = 1
     return user32.CallNextHookEx(None, nCode, wParam, lParam)
 
 
@@ -1857,11 +2066,46 @@ def stable_tag(s):
 
 
 MUTEX_HANDLE = [None]
+INSTANCE_LOCK = [None]
+INSTANCE_FAIL_REASON = [""]
+
+GENERIC_READ = 0x80000000
+GENERIC_WRITE = 0x40000000
+OPEN_ALWAYS = 4
+FILE_ATTRIBUTE_HIDDEN = 0x2
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+kernel32.CreateFileW.restype = ctypes.c_void_p
+kernel32.CreateFileW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, ctypes.c_void_p,
+                                 wt.DWORD, wt.DWORD, ctypes.c_void_p]
 
 
-def _release_mutex():
-    h = MUTEX_HANDLE[0]
-    MUTEX_HANDLE[0] = None
+def _acquire_instance_lock():
+    """用「独占打开一个锁文件」当跨会话的单实例闸。
+
+    v1.4.4 安全整改 M-1：`Local\\` 互斥量是按登录会话隔离的，控制台 + RDP
+    两个会话各起一份不会互相看见，两份都会写同一份 stats.json。文件句柄没有
+    这个限制，而且进程一死系统就释放，不会留死锁。
+    """
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        h = kernel32.CreateFileW(INSTANCE_LOCK_FILE,
+                                 GENERIC_READ | GENERIC_WRITE,
+                                 0,                      # 共享模式 0：别人打不开
+                                 None, OPEN_ALWAYS, FILE_ATTRIBUTE_HIDDEN, None)
+        if not h or h == INVALID_HANDLE_VALUE:
+            log_error("instance.lock 打开失败 err=%d" % ctypes.get_last_error())
+            return False
+        INSTANCE_LOCK[0] = h
+        return True
+    except Exception:
+        log_error("instance.lock 打开异常")
+        return False
+
+
+def _release_instance_lock():
+    h = INSTANCE_LOCK[0]
+    INSTANCE_LOCK[0] = None
     if h:
         try:
             kernel32.CloseHandle(h)
@@ -1869,27 +2113,126 @@ def _release_mutex():
             pass
 
 
+def _release_mutex():
+    """释放单实例相关的全部句柄（互斥量 + 锁文件）。可重复调用。"""
+    h = MUTEX_HANDLE[0]
+    MUTEX_HANDLE[0] = None
+    if h:
+        try:
+            kernel32.CloseHandle(h)
+        except Exception:
+            pass
+    _release_instance_lock()
+
+
 def single_instance_guard():
+    """单实例守卫：同会话靠互斥量，跨会话靠 instance.lock。
+
+    返回真值句柄表示拿到单实例；返回 None 表示已经有实例在跑（原因记在
+    INSTANCE_FAIL_REASON）。CreateMutexW 失败（名字被占成别的对象、资源不足）
+    不再当作「正常」——退到锁文件判定，锁文件也拿不到就明确返回 None，
+    调用方必须拒绝启动。
+    """
+    INSTANCE_FAIL_REASON[0] = ""
     tag = stable_tag(DATA_DIR.lower())
     name = "Local\\TypeCount_%s" % tag
     ctypes.set_last_error(0)
     h = kernel32.CreateMutexW(None, False, name)
-    if ctypes.get_last_error() == 183:
+    err = ctypes.get_last_error()
+    if not h:
+        # v1.4.4 安全整改 L-2：这里以前直接当成成功，等于单实例守卫静默失效
+        log_error("CreateMutexW 失败 err=%d，改用 instance.lock 判定单实例" % err)
+        mutex_ok = False
+    elif err == 183:
         # 已经有同名实例：把自己的句柄关掉再返回，避免句柄泄漏
         try:
             kernel32.CloseHandle(h)
         except Exception:
             pass
+        INSTANCE_FAIL_REASON[0] = "same-session"
         return None
-    MUTEX_HANDLE[0] = h
+    else:
+        MUTEX_HANDLE[0] = h
+        mutex_ok = True
+
+    if not _acquire_instance_lock():
+        if mutex_ok:
+            try:
+                kernel32.CloseHandle(h)
+            except Exception:
+                pass
+            MUTEX_HANDLE[0] = None
+        INSTANCE_FAIL_REASON[0] = "other-session"
+        return None
+
     import atexit
     atexit.register(_release_mutex)
-    return h
+    return MUTEX_HANDLE[0] or INSTANCE_LOCK[0]
 
 
 PUMP_TID = [0]
 PUMP_THREAD = [None]
 TRAY = [None]
+PUMP_READY = threading.Event()
+PING_EVENT = threading.Event()
+REHOOK_EVENT = threading.Event()
+REHOOK_OK = [None]
+
+
+def _system_input_tick():
+    """系统最近一次输入的时间戳（毫秒 tick）。拿不到返回 None。"""
+    try:
+        li = LASTINPUTINFO()
+        li.cbSize = ctypes.sizeof(LASTINPUTINFO)
+        if user32.GetLastInputInfo(ctypes.byref(li)):
+            return int(li.dwTime)
+    except Exception:
+        return None
+    return None
+
+
+def _install_hook_here():
+    """在当前线程装钩。只能在 pump 线程里调用。返回是否成功。"""
+    try:
+        if HOOK_HANDLE[0]:
+            user32.UnhookWindowsHookEx(HOOK_HANDLE[0])
+            HOOK_HANDLE[0] = None
+    except Exception:
+        log_error()
+    ctypes.set_last_error(0)
+    h = user32.SetWindowsHookExW(WH_KEYBOARD_LL, HOOK_REF[0],
+                                 kernel32.GetModuleHandleW(None), 0)
+    if not h:
+        HOOK_ERR[0] = ctypes.get_last_error()
+        log_error("SetWindowsHookExW 失败 err=%d" % HOOK_ERR[0])
+        return False
+    HOOK_HANDLE[0] = h
+    return True
+
+
+def request_rehook(timeout=3.0):
+    """让 pump 线程原地重装钩子。返回是否装成功。"""
+    tid = PUMP_TID[0]
+    if not tid:
+        return False
+    REHOOK_OK[0] = None
+    REHOOK_EVENT.clear()
+    if not user32.PostThreadMessageW(tid, WM_REHOOK, 0, 0):
+        return False
+    if not REHOOK_EVENT.wait(timeout):
+        return False
+    return bool(REHOOK_OK[0])
+
+
+def ping_pump(timeout=2.0):
+    """给 pump 线程发一次心跳，问它还活着吗。"""
+    tid = PUMP_TID[0]
+    if not tid:
+        return False
+    PING_EVENT.clear()
+    if not user32.PostThreadMessageW(tid, WM_PING, 0, 0):
+        return False
+    return PING_EVENT.wait(timeout)
 
 
 def start_hook(before_loop=None):
@@ -1904,11 +2247,7 @@ def start_hook(before_loop=None):
 
     def pump():
         HOOK_REF[0] = HOOKPROC(_hook_proc)
-        ctypes.set_last_error(0)
-        HOOK_HANDLE[0] = user32.SetWindowsHookExW(WH_KEYBOARD_LL, HOOK_REF[0],
-                                                  kernel32.GetModuleHandleW(None), 0)
-        if not HOOK_HANDLE[0]:
-            HOOK_ERR[0] = ctypes.get_last_error()
+        if not _install_hook_here():
             ready.set()
             return
         PUMP_TID[0] = kernel32.GetCurrentThreadId()
@@ -1936,6 +2275,13 @@ def start_hook(before_loop=None):
                     LISTENER.error("消息循环异常退出，Win32 错误码 %d" % err)
                     log_error("message loop failed, GetMessageW=-1 err=%d" % err)
                     break                      # 异常退出，同样要走 finally 清理
+                if msg.message == WM_PING:
+                    PING_EVENT.set()
+                    continue
+                if msg.message == WM_REHOOK:
+                    REHOOK_OK[0] = _install_hook_here()
+                    REHOOK_EVENT.set()
+                    continue
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
         finally:
@@ -1952,11 +2298,15 @@ def start_hook(before_loop=None):
             except Exception:
                 log_error()
             PUMP_TID[0] = 0
+            PUMP_READY.clear()
 
     th = threading.Thread(target=pump, daemon=True, name="hooked-pump")
     PUMP_THREAD[0] = th
+    PUMP_READY.clear()
     th.start()
     ready.wait(3.0)
+    if ok[0]:
+        PUMP_READY.set()
     return ok[0]
 
 
@@ -1970,18 +2320,130 @@ def stop_hook(timeout=3.0):
     return not (th is not None and th.is_alive())
 
 
+# ---------------------------------------------------------------- 监听健康监控
+
+HOOK_STALL_SEC = 120.0          # 系统这段时间有输入，但我们一个键都没收到 → 可疑
+HOOK_REHOOK_COOLDOWN = 300.0    # 两次重装之间至少隔这么久，避免来回折腾
+HEALTH_INTERVAL = 10.0
+HEALTH_STOP = threading.Event()
+HEALTH_THREAD = [None]
+HEALTH_STATE = {"last_seen": 0, "input_tick": None, "last_action": -1e9}
+HEALTH_ON_DEAD = [None]         # pump 心跳连续失败时的回调（由 App 注册，重建托盘）
+
+
+def decide_hook_action(now, last_key_mono, seen, last_seen, input_tick,
+                       last_input_tick, last_action,
+                       stall=HOOK_STALL_SEC, cooldown=HOOK_REHOOK_COOLDOWN):
+    """纯函数：根据「系统有没有输入」和「我们有没有计数」判断要不要重装钩子。
+
+    返回 "none" / "rehook"。
+    - 系统这段时间没有任何输入（tick 没动）：什么都不做，用户只是没在打字；
+    - 最近 stall 秒内收到过键：钩子是活的；
+    - seen 还在涨：钩子是活的；
+    - 刚重装过（冷却期内）：先不动，避免抖动。
+    """
+    if input_tick is None or last_input_tick is None:
+        return "none"
+    if input_tick == last_input_tick:
+        return "none"
+    if now - last_key_mono < stall:
+        return "none"
+    if seen != last_seen:
+        return "none"
+    if now - last_action < cooldown:
+        return "none"
+    return "rehook"
+
+
+def health_tick(now=None):
+    """一次健康检查。返回这次做了什么（"none" / "rehook" / "pump-dead"）。"""
+    now = time.monotonic() if now is None else now
+    drain_hook_exc_log()
+
+    tick = _system_input_tick()
+    seen = LISTENER.counters()["seen"]
+    action = decide_hook_action(now, KEY_MONO[0], seen, HEALTH_STATE["last_seen"],
+                                tick, HEALTH_STATE["input_tick"],
+                                HEALTH_STATE["last_action"])
+    HEALTH_STATE["last_seen"] = seen
+    HEALTH_STATE["input_tick"] = tick
+
+    if action == "rehook":
+        HEALTH_STATE["last_action"] = now
+        if request_rehook(3.0):
+            log_error("钩子长时间收不到按键，已重新安装")
+        else:
+            LISTENER.error("钩子重新安装失败")
+            log_error("钩子重新安装失败")
+        return "rehook"
+
+    # 心跳：连续两次失败才判死，避免一次调度延迟就误报
+    if PUMP_TID[0] and not ping_pump(1.0) and not ping_pump(1.0):
+        log_error("钩子线程心跳超时")
+        if now - HEALTH_STATE["last_action"] >= HOOK_REHOOK_COOLDOWN:
+            HEALTH_STATE["last_action"] = now
+            cb = HEALTH_ON_DEAD[0]
+            if cb is not None:
+                try:
+                    cb()
+                except Exception:
+                    log_error()
+            else:
+                LISTENER.error("钩子线程无响应")
+        return "pump-dead"
+    return "none"
+
+
+def _health_loop():
+    while not HEALTH_STOP.wait(HEALTH_INTERVAL):
+        try:
+            health_tick()
+        except Exception:
+            log_error()
+
+
+def start_health_monitor(on_dead=None):
+    HEALTH_ON_DEAD[0] = on_dead
+    if HEALTH_THREAD[0] is not None and HEALTH_THREAD[0].is_alive():
+        return True
+    HEALTH_STOP.clear()
+    th = threading.Thread(target=_health_loop, daemon=True, name="hook-health")
+    HEALTH_THREAD[0] = th
+    th.start()
+    return True
+
+
+def stop_health_monitor(timeout=2.0):
+    HEALTH_STOP.set()
+    th = HEALTH_THREAD[0]
+    if th is not None and th.is_alive():
+        th.join(timeout)
+    return not (th is not None and th.is_alive())
+
+
+def restart_hook(before_loop=None):
+    """彻底重启 pump 线程（钩子 + 托盘）。返回是否成功。"""
+    stop_hook()
+    return start_hook(before_loop=before_loop)
+
+
 def run_daemon():
     """无界面模式：只有钩子和落盘，没有托盘。托盘起不来时的安全退路。"""
     store = Store()
     LISTENER.set(ST_INIT)
+    load_settings()
+    start_app_resolver()
     if not start_hook():
         LISTENER.error("钩子安装失败，Win32 错误码 %d" % HOOK_ERR[0])
+        stop_app_resolver()
         return 1
     # 只把 init 推进到 listening：消息循环若是立刻 -1 退出，LISTENER 已经是
     # ST_ERROR，这里不能把它盖回「正在监听」
     if LISTENER.get() == ST_INIT:
         LISTENER.set(ST_LISTEN)
     _write_pid_retry()
+    # 无界面时没有托盘可重建，心跳失败走 LISTENER.error（状态可见性靠日志与 pid）
+    start_health_monitor()
     import atexit
     atexit.register(_remove_pid)
     prev = time.time()
@@ -1999,7 +2461,9 @@ def run_daemon():
             _maybe_report(store)
     finally:
         _remove_pid()
+        stop_health_monitor()
         stop_hook()
+        stop_app_resolver()
     return 0
 
 
@@ -2067,11 +2531,15 @@ class App(object):
         self.big_label = None
         self.sub_label = None
         self.toggle_btn = None
+        self.apps_var = None
+        self.apps_chk = None
         self._shown_state = None
 
     # ---------- 组装
     def start(self):
         LISTENER.set(ST_INIT)
+        load_settings()                 # 先把设置读进缓存，钩子回调里只查缓存
+        start_app_resolver()
 
         self.tray = Tray(on_open=lambda: self.q.put("open"),
                          on_toggle=self.toggle_from_tray,
@@ -2096,6 +2564,7 @@ class App(object):
             LISTENER.set(ST_LISTEN)
         _write_pid_retry()
         self.start_flusher()
+        start_health_monitor(on_dead=self.on_pump_dead)
 
         # 平时不进 Tk：光托盘 + 钩子大概 12 MB，拉起 Tk 要多背 8 MB 左右。
         # 真要开界面（双击托盘、手动启动、22 点出报告）才建，建了就一直在。
@@ -2166,7 +2635,9 @@ class App(object):
         """半启动时的兜底收尾，重复调用无副作用。"""
         LISTENER.set(ST_QUIT)
         self.flush_stop.set()
+        stop_health_monitor()
         stop_hook()
+        stop_app_resolver()
         _remove_pid()
         try:
             if self.root is not None:
@@ -2174,6 +2645,16 @@ class App(object):
         except Exception:
             pass
         self.quitting = True
+
+    def on_pump_dead(self):
+        """健康监控发现钩子线程没反应：重建（钩子 + 托盘）。"""
+        log_error("钩子线程无响应，尝试重建")
+        if restart_hook(before_loop=self.tray.start if self.tray else None):
+            LISTENER.set(ST_LISTEN)
+            self.q.put("refresh")
+            log_error("钩子线程已重建")
+        else:
+            LISTENER.error("钩子线程重建失败")
 
     # ---------- 界面
     def _build(self):
@@ -2211,6 +2692,14 @@ class App(object):
 
         tk.Label(wrap, text="关掉这个窗口只是收进托盘，统计继续跑",
                  bg=card, fg=sub, font=(FONT, 8)).pack(anchor="w", pady=(14, 0))
+        # v1.4.4 安全整改 M-3：应用名采集的界面开关，关掉就彻底不记程序名
+        self.apps_var = tk.BooleanVar(master=self.root, value=apps_enabled())
+        self.apps_chk = tk.Checkbutton(
+            wrap, text="记录前台程序名（只记 exe 名，不记窗口标题和输入内容）",
+            variable=self.apps_var, command=self.on_toggle_apps,
+            bg=card, fg=sub, font=(FONT, 8), anchor="w",
+            activebackground=card, selectcolor=card, bd=0, highlightthickness=0)
+        self.apps_chk.pack(anchor="w", pady=(6, 0))
         self.refresh()
 
     def hide(self):
@@ -2232,6 +2721,35 @@ class App(object):
         except Exception:
             log_error()
         self.refresh()
+        self.maybe_show_privacy_notice()
+
+    def on_toggle_apps(self):
+        """勾选框回调：只改设置文件，不动历史数据。"""
+        s = load_settings()
+        s["collect_apps"] = bool(self.apps_var.get())
+        if not save_settings(s):
+            # 保存失败：界面回到实际生效值，不让开关骗人
+            self.apps_var.set(apps_enabled())
+            log_error("程序名开关保存失败，已回退到原状态")
+            return
+        if not s["collect_apps"]:
+            # 关掉之后不再把内存里还没落盘的程序名写进去
+            with PEND_LOCK:
+                PEND["apps"].clear()
+
+    def maybe_show_privacy_notice(self):
+        """首次看到界面时弹一次隐私说明，确认后记版本号，不再重复弹。"""
+        if not privacy_notice_pending():
+            return False
+        try:
+            from tkinter import messagebox
+            messagebox.showinfo("打字统计 · 隐私说明", PRIVACY_NOTICE_TEXT,
+                                parent=self.root)
+        except Exception:
+            log_error()
+            return False
+        ack_privacy_notice()
+        return True
 
     def status_text(self):
         state, dropped, seen = LISTENER.snapshot()
@@ -2360,7 +2878,9 @@ class App(object):
         except Exception:
             log_error()
         _remove_pid()
+        stop_health_monitor()
         stop_hook()                          # 解钩 + 删托盘图标，都在 pump 线程 finally 里
+        stop_app_resolver()
         if final and self.root is not None:
             try:
                 self.root.quit()
@@ -2371,6 +2891,20 @@ class App(object):
 
 def run_app():
     if not single_instance_guard():
+        # v1.4.4：以前这里静默 return 0，用户以为「点了没反应」。
+        # 现在明确区分「同一会话已有实例」和「另一个登录会话已有实例」。
+        reason = INSTANCE_FAIL_REASON[0]
+        log_error("已有实例在运行（%s），本次不启动" % (reason or "unknown"))
+        text = ("打字统计已经在运行了，不会重复启动。\n\n"
+                if reason != "other-session" else
+                "打字统计已经在另一个登录会话里运行了。\n\n"
+                "两个实例同时写一份统计数据会互相覆盖，所以这次不启动。\n")
+        try:
+            user32.MessageBoxW(None, text + "如果托盘里看不到图标，可以用任务管理器"
+                                          "确认一下，或先执行 --stop 再启动。",
+                               "打字统计", 0x40)
+        except Exception:
+            pass
         return 0
     app = App()
     return app.start()
@@ -2658,11 +3192,17 @@ def main():
     if "--headless" in args:
         # 只有钩子和落盘，没有托盘和界面；托盘起不来时的退路
         if not single_instance_guard():
+            log_error("已有实例在运行（%s），--headless 本次不启动"
+                      % (INSTANCE_FAIL_REASON[0] or "unknown"))
             return
         sys.exit(run_daemon())
 
     # 默认：托盘 + 主界面，关窗收进托盘，后台继续统计
     sys.exit(run_app())
+
+
+# 启动时读一次设置，钩子回调里只查缓存，绝不触发磁盘 IO
+load_settings()
 
 
 if __name__ == "__main__":

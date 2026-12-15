@@ -39,6 +39,18 @@ $src = Get-Content (Join-Path $root "typecount.py") -Raw -Encoding utf8
 if ($src -match '(?m)^VERSION = "([^"]+)"') { $ver = $Matches[1] } else { throw "读不到 VERSION" }
 Log "typecount.py VERSION = $ver"
 
+# v1.4.4 安全整改 M-4：三处版本号必须完全一致，否则直接停，不允许打出「对不上号」的包
+$issSrc = Get-Content (Join-Path $PSScriptRoot "installer.iss") -Raw -Encoding utf8
+if ($issSrc -match '#define MyAppVersion "([^"]+)"') { $issVer = $Matches[1] } else { throw "installer.iss 里读不到 MyAppVersion" }
+$viSrc = Get-Content (Join-Path $PSScriptRoot "version_info.txt") -Raw -Encoding utf8
+if ($viSrc -match "ProductVersion', u'([^']+)'") { $viVer = $Matches[1] } else { throw "version_info.txt 里读不到 ProductVersion" }
+if ($viSrc -match 'filevers=\(([0-9, ]+)\)') { $viTuple = ($Matches[1] -replace ' ','') } else { throw "version_info.txt 里读不到 filevers" }
+$wantTuple = (($ver -split '\.') + @('0','0','0'))[0..3] -join ','
+if (($issVer -ne $ver) -or ($viVer -ne $ver) -or ($viTuple -ne $wantTuple)) {
+    throw ("版本不一致：typecount=$ver installer=$issVer version_info=$viVer filevers=$viTuple（应为 $wantTuple）")
+}
+Log "VERSION-CONSISTENT py=$ver iss=$issVer version_info=$viVer filevers=$viTuple"
+
 # 0.5) 测试关卡：默认必须跑；只有显式 -SkipTests 才跳过，且留 SKIPPED 标记
 $suites = @(
     @{ Name = "concurrency_test"; Args = @("tests\concurrency_test.py") },
@@ -181,6 +193,13 @@ if (-not (Test-Path $setup)) { throw "没有生成 TypeCount_Setup.exe" }
 $sha = (Get-FileHash $setup -Algorithm SHA256).Hash
 Log ("TypeCount_Setup.exe 大小 = {0:N0} 字节" -f (Get-Item $setup).Length)
 Log "SHA-256 = $sha"
+# v1.4.4 安全整改 M-4：校验值随包一起发布，安装前可以离线核对
+$shaFile = "$setup.sha256"
+Set-Content -Path $shaFile -Value ("{0}  TypeCount_Setup.exe" -f $sha) -Encoding ascii
+Log "SHA-256 文件 = $shaFile"
+$sumFile = Join-Path (Split-Path -Parent $setup) "SHA256SUMS.txt"
+Set-Content -Path $sumFile -Value ("{0}  TypeCount_Setup.exe  (v{1})" -f $sha, $ver) -Encoding ascii
+Log "SHA-256 汇总 = $sumFile"
 if ($testSkipped) { Log "TESTS=SKIPPED reason=-SkipTests（产物未经验证）" } else { Log ("TESTS=RUN pass={0}/{1}" -f $testPass, $suites.Count) }
 
 Log "== 打包完成 =="

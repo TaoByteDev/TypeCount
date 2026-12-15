@@ -122,22 +122,33 @@ try:
 except OSError:
     pass
 
-# ---------- 6. 钩子回调异常：计数 + 写日志，不炸 ----------
+# ---------- 6. 钩子回调异常：只计数不写盘，日志由非回调线程补写 ----------
+# v1.4.4 起契约变了：回调里禁止任何磁盘 IO（写盘会拉长回调、更容易被系统摘钩），
+# 只累计次数并置脏标记；日志由 drain_hook_exc_log() 在别的线程补写。
 reset_dir()
 tc.HOOK_EXC[0] = 0
+tc.HOOK_EXC_DIRTY[0] = 0
 import ctypes  # noqa: E402
 
 kb = tc.KBDLLHOOKSTRUCT()
 kb.vkCode = 65
 p = ctypes.cast(ctypes.byref(kb), ctypes.c_void_p).value
 orig_on_key = tc.on_key
+orig_log = tc.log_error
+log_hits = [0]
 
 
 def boom(vk):
     raise RuntimeError("模拟 on_key 内部异常")
 
 
+def angry_log(*a, **k):
+    log_hits[0] += 1
+    raise AssertionError("钩子回调里不允许写日志")
+
+
 tc.on_key = boom
+tc.log_error = angry_log
 try:
     try:
         tc._hook_proc(0, tc.WM_KEYDOWN, p)
@@ -147,11 +158,18 @@ try:
         check("hook-proc-no-raise", True)
 finally:
     tc.on_key = orig_on_key
+    tc.log_error = orig_log
 check("hook-exc-counted", tc.HOOK_EXC[0] >= 1, str(tc.HOOK_EXC[0]))
+check("hook-exc-dirty", tc.HOOK_EXC_DIRTY[0] == 1, str(tc.HOOK_EXC_DIRTY[0]))
+check("hook-exc-no-log-in-callback", log_hits[0] == 0, str(log_hits[0]))
+check("hook-exc-log-not-written", not os.path.exists(tc.LOG_FILE),
+      tc.LOG_FILE if os.path.exists(tc.LOG_FILE) else "no log file")
+tc.drain_hook_exc_log()
 log = ""
 if os.path.exists(tc.LOG_FILE):
     log = open(tc.LOG_FILE, encoding="utf-8").read()
 check("hook-exc-logged", "钩子回调异常" in log, log.splitlines()[-1][:60] if log else "no log")
+check("hook-exc-dirty-cleared", tc.HOOK_EXC_DIRTY[0] == 0)
 
 # ---------- 7. 单实例互斥量 ----------
 h1 = tc.single_instance_guard()
