@@ -22,7 +22,6 @@
 import ast
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -142,14 +141,31 @@ def case_stats_acl():
     tc._tmpdir_deleted = _tmpdir.drop(d)    # 只删本进程建的这一份
 
 
+def _clear_stats_path():
+    """把测试数据目录里的 stats.json 清成"不存在"。
+
+    v1.4.7：以前这里用目录删除接口去删 stats.json 这个**文件路径**，
+    对文件只会报 NotADirectoryError 再被 ignore_errors 吞掉，属于无效调用。
+    现在按实际类型处理，而且**只处理直接子项**：
+    是文件/链接就删，是空目录就 rmdir，绝不递归、不跟随链接。
+    """
+    p = tc.DATA_FILE
+    if os.path.islink(p) or os.path.isfile(p):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    elif os.path.isdir(p):
+        try:
+            os.rmdir(p)                 # 空目录才删得掉；非空就留着，不递归
+        except OSError:
+            pass
+
+
 def case_stats_corrupt():
     cases = {}
     # 目录冒充文件
-    shutil.rmtree(tc.DATA_FILE, ignore_errors=True)
-    try:
-        os.remove(tc.DATA_FILE)
-    except OSError:
-        pass
+    _clear_stats_path()
     os.makedirs(tc.DATA_FILE, exist_ok=True)
     try:
         s = tc.Store()
@@ -157,7 +173,7 @@ def case_stats_corrupt():
         cases["dir"] = True
     except Exception as e:
         cases["dir"] = False
-    shutil.rmtree(tc.DATA_FILE, ignore_errors=True)
+    _clear_stats_path()
 
     # 二进制垃圾
     with open(tc.DATA_FILE, "wb") as f:

@@ -13,9 +13,9 @@
 import importlib.util
 import os
 import sys
-import tempfile
-
 from PIL import Image
+
+import _tmpdir     # 本次独占临时目录（v1.4.7）
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RESULTS = []
@@ -64,7 +64,10 @@ def main():
     normal = solid((30, 90, 255, 255))
     paused = solid((120, 120, 120, 255))
 
-    out = os.path.join(tempfile.gettempdir(), "tc_preview_check.png")
+    # v1.4.7：以前固定落在 %TEMP% 下一个写死的文件名上，会和并发运行撞名，
+    # 收尾还会顺手删掉同名文件。改成每次独占目录，只删自己那一份。
+    preview_dir = _tmpdir.make("tc_preview")
+    out = os.path.join(preview_dir, "preview_check.png")
     mod.preview(normal, paused, out)
 
     img = Image.open(out).convert("RGB")
@@ -101,10 +104,7 @@ def main():
         img.getpixel(slot_center(1, 48, PAD + 256 + PAD))))
     check("4 rows-differ", diff > 100, "diff=%d" % diff)
 
-    try:
-        os.remove(out)
-    except OSError:
-        pass
+    _tmpdir.drop(preview_dir)
 
     failed = [n for n, ok in RESULTS if not ok]
     print("\n共 %d 条，失败 %d 条" % (len(RESULTS), len(failed)))

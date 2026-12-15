@@ -17,13 +17,16 @@
 import os
 import struct
 import sys
-import tempfile
 import tkinter as tk
+
+import _tmpdir     # 本次独占临时目录（v1.4.7）
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-os.environ["TYPECOUNT_DIR"] = os.path.join(tempfile.gettempdir(), "tc_icon")
+# v1.4.7：以前是固定名 %TEMP%\tc_icon，跨次运行会留着上次的 stats.json 等文件，
+# 污染本次断言；改成每次独占目录。
+os.environ["TYPECOUNT_DIR"] = _tmpdir.make("tc_icon")
 
 import typecount as tc  # noqa: E402
 
@@ -120,8 +123,8 @@ def case_tray_icon():
 
 # ---------------------------------------------------------------- 6
 def case_missing_grace():
-    empty = os.path.join(tempfile.gettempdir(), "tc_icon_empty")
-    os.makedirs(empty, exist_ok=True)
+    # v1.4.7：同样改成独占目录（原来的 tc_icon_empty 是固定名，会留下上次的 ico）
+    empty = _tmpdir.make("tc_icon_empty")
     for name in ("typecount.ico", "typecount_paused.ico"):
         p = os.path.join(empty, name)
         if os.path.exists(p):

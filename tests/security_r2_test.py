@@ -796,6 +796,82 @@ def case_save_failure_paths():
     check("save-ok-after-failures", tc.apps_enabled() is True)
 
 
+# ================================================================ 9. 测试卫生
+def case_tmpdir_hygiene():
+    print("== 测试卫生：icon/privacy 与 _tmpdir 使用纪律 ==")
+    icon = read(os.path.join(ROOT, "tests", "icon_test.py"))
+    priv = read(os.path.join(ROOT, "tests", "privacy_test.py"))
+
+    # icon_test：数据目录和假 asset 目录都必须独占
+    check("icon-uses-tmpdir", '_tmpdir.make("tc_icon")' in icon)
+    check("icon-empty-uses-tmpdir", '_tmpdir.make("tc_icon_empty")' in icon)
+    check("icon-no-fixed-dir",
+          "tc_icon\")" not in icon.replace('_tmpdir.make("tc_icon")', ""),
+          "still has literal tc_icon")
+
+    # privacy_test：不许再把文件路径交给 rmtree
+    rmtree_on_datafile = "shutil.rmtree(" + "tc.DATA_FILE"
+    check("privacy-no-rmtree-datafile", rmtree_on_datafile not in priv)
+    check("privacy-has-narrow-cleaner", "def _clear_stats_path()" in priv)
+    check("privacy-cleaner-not-recursive",
+          "shutil.rmtree" not in priv.split("def _clear_stats_path()")[1][:600])
+
+    # preview_test：临时预览图也不许落在固定名上
+    prev = read(os.path.join(ROOT, "tests", "preview_test.py"))
+    check("preview-uses-tmpdir", '_tmpdir.make("tc_preview")' in prev)
+    check("preview-no-fixed-file", "tc_preview_check.png" not in prev)
+    check("preview-no-bare-remove", "os.remove(out)" not in prev)
+
+    # 所有用 _tmpdir 的脚本都要 import 它
+    missing = []
+    for name in os.listdir(os.path.join(ROOT, "tests")):
+        if not name.endswith(".py"):
+            continue
+        src = read(os.path.join(ROOT, "tests", name))
+        if "_tmpdir." in src and "import _tmpdir" not in src:
+            missing.append(name)
+    check("tmpdir-imports-consistent", not missing, str(missing))
+
+    # 测试里不许出现长跑目录的字面路径（防止谁手滑写死一个 rmtree）
+    leaked = []
+    for name in os.listdir(os.path.join(ROOT, "tests")):
+        if name.endswith(".py") and ("TypeCount" + "Soak") in read(
+                os.path.join(ROOT, "tests", name)):
+            leaked.append(name)
+    check("tests-no-soak-literal", not leaked, str(leaked))
+
+    # 运行时：不是自己建的目录，一律拒绝删，且目录还在
+    repo_still = _tmpdir.drop(ROOT) is False and os.path.isdir(ROOT)
+    check("tmpdir-refuses-repo", repo_still)
+
+    sibling = tempfile.mkdtemp(prefix="tc_r2_sibling_")   # 模拟"别人建的目录"，故意不登记
+    os.makedirs(sibling, exist_ok=True)
+    marker = os.path.join(sibling, "keep.txt")
+    with open(marker, "w", encoding="utf-8") as f:
+        f.write("别人测试的数据")
+    try:
+        refused = _tmpdir.drop(sibling) is False
+        check("tmpdir-refuses-sibling", refused and os.path.exists(marker))
+    finally:
+        shutil.rmtree(sibling, ignore_errors=True)
+
+    # 运行时：自己建的就该删干净
+    mine = _tmpdir.make("tc_r2_mine")
+    with open(os.path.join(mine, "x.txt"), "w", encoding="utf-8") as f:
+        f.write("x")
+    ok = _tmpdir.drop(mine) is True and not os.path.exists(mine)
+    check("tmpdir-drops-own", ok)
+
+    # 运行时：已有文件不会被"顺手"删掉（make 只新建，不动同名旧内容以外的东西）
+    probe = _tmpdir.make("tc_r2_isolate")
+    victim_file = os.path.join(probe, "user_owned.txt")
+    with open(victim_file, "w", encoding="utf-8") as f:
+        f.write("不算测试数据")
+    other = _tmpdir.make("tc_r2_other")
+    _tmpdir.drop(other)
+    check("tmpdir-drop-does-not-touch-others", os.path.exists(victim_file))
+
+
 # ================================================================ main
 def main():
     case_build_gate()
@@ -809,6 +885,7 @@ def main():
     case_tick_wrap()
     case_tmpdir_safety()
     case_save_failure_paths()
+    case_tmpdir_hygiene()
 
     failed = [n for n, ok in RESULTS if not ok]
     print("")
