@@ -30,7 +30,12 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 AllowNoIcons=yes
 CloseApplications=yes
+; 升级时程序若还在跑，由 [Code] 的 InitializeSetup 负责关掉/中止，不靠重启程序
 RestartApplications=no
+; 产品只承诺 Windows 10/11 64 位；MinVersion 挡住 Win7/8.1，避免装上去跑不起来
+MinVersion=10.0
+; 需要安装日志，方便出问题时排查（日志里不含用户统计内容）
+SetupLogging=yes
 ; 不改系统级设置，不申请提权
 ChangesAssociations=no
 ChangesEnvironment=no
@@ -74,6 +79,151 @@ begin
   Result := AddBackslash(ExpandConstant('{localappdata}')) + 'TypeCount';
 end;
 
+{ ---------------- 单实例检测 ----------------
+  为什么不用 AppMutex= 指令：typecount.py 的互斥量名是按数据目录算出来的
+  （Local\TypeCount_<stable_tag(DATA_DIR.lower())>，stable_tag 是 32 位 FNV-1a），
+  数据目录里带用户名，每个 Windows 用户都不一样。AppMutex 是编译期写死的常量，
+  对不上。这里用同样的算法在 [Code] 里算出同一个名字，再调 CheckForMutexes，
+  效果等价，而且升级时能准确判断"这个用户的那一份是否在跑"。
+   已知限制：路径含非 ASCII 字符时，Pascal 侧按 ANSI 取字节、Python 侧按 UTF-8，
+   哈希会对不上；这种情况下退回按窗口名查找，仍然能发现运行中的实例。 }
+function Fnv1a32Tag(const S: AnsiString): String;
+var
+  i: Integer;
+  h: LongWord;
+begin
+  h := 2166136261;
+  for i := 1 to Length(S) do
+  begin
+    h := (h xor LongWord(Ord(S[i]))) * 16777619;
+  end;
+  Result := Lowercase(IntToHex(h, 8));
+end;
+
+function AppMutexName(): String;
+begin
+  Result := 'Local\TypeCount_' + Fnv1a32Tag(Lowercase(AnsiString(ExpectedDataDir())));
+end;
+
+function IsTypeCountRunning(): Boolean;
+begin
+  Result := CheckForMutexes(AppMutexName());
+  if not Result then
+    { 托盘窗口名固定是 TypeCount，兜住上面对非 ASCII 路径算不出同名互斥量的情况 }
+    Result := (FindWindowByWindowName('TypeCount') <> 0);
+end;
+
+procedure StopTypeCount();
+var
+  Rc: Integer;
+begin
+  { --stop 是程序自带的"让后台守护退出"开关，和卸载时用的是同一个 }
+  Exec(ExpandConstant('{app}\{#MyAppExeName}'), '--stop', '', SW_HIDE, ewWaitUntilTerminated, Rc);
+end;
+
+procedure PauseMs(Milliseconds: Integer);
+var
+  Rc: Integer;
+begin
+  { [Code] 里没有可靠的 Sleep，用系统自带的 PowerShell 做一次短暂等待。
+    Windows 10/11 一定带 Windows PowerShell，不额外依赖别的东西。 }
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -Command "Start-Sleep -Milliseconds ' +
+    IntToStr(Milliseconds) + '"',
+    '', SW_HIDE, ewWaitUntilTerminated, Rc);
+end;
+
+function WaitTypeCountExit(Tries: Integer): Boolean;
+begin
+  Result := not IsTypeCountRunning();
+  while (not Result) and (Tries > 0) do
+  begin
+    PauseMs(300);
+    Result := not IsTypeCountRunning();
+    Tries := Tries - 1;
+  end;
+end;
+
+function InitializeSetup(): Boolean;
+var
+  Answer: Integer;
+begin
+  Result := True;
+  if not IsTypeCountRunning() then
+    Exit;
+
+  if WizardSilent then
+  begin
+    { 静默安装/升级：先尝试关掉，关不掉就中止，绝不硬覆盖正在运行的文件 }
+    StopTypeCount();
+    Result := WaitTypeCountExit(15);
+    if Result then
+      Log('静默安装：检测到运行中的 TypeCount，已用 --stop 关闭')
+    else
+      Log('静默安装：TypeCount 仍在运行，中止安装');
+    Exit;
+  end;
+
+  Answer := MsgBox(
+    'TypeCount 正在运行。' + #13#10 + #13#10 +
+    '安装或升级需要先关掉它，否则程序文件会被占用。' + #13#10 + #13#10 +
+    '点「是」：现在自动关闭并继续安装（统计数据不受影响）' + #13#10 +
+    '点「否」：退出安装，稍后自己关掉再装',
+    mbConfirmation, MB_YESNO);
+  if Answer <> IDYES then
+  begin
+    Result := False;
+    Exit;
+  end;
+
+  StopTypeCount();
+  Result := WaitTypeCountExit(15);
+  if not Result then
+    MsgBox('TypeCount 没能自动关闭。' + #13#10 + #13#10 +
+      '请右键任务栏托盘里的 TypeCount 图标，选择「退出」，然后重新运行安装程序。',
+      mbError, MB_OK);
+end;
+
+{ ---------------- 卸载删数据 ----------------
+  /DATADIR=<path> 只是为了自动化测试能在一个临时目录里验证"删除数据"分支而存在的
+  测试钩子，正常卸载不会用到它：
+    - 只在静默卸载时生效；
+    - 路径必须严格位于 %TEMP% 之内；
+    - 任何不满足的情况一律「拒绝删除」，绝不退回删默认数据目录。 }
+function ResolveDeleteTarget(): String;
+var
+  P, T: String;
+begin
+  Result := '';
+  P := Trim(ExpandConstant('{param:DATADIR|}'));
+  if P = '' then
+  begin
+    Result := ExpectedDataDir();
+    Exit;
+  end;
+
+  if not UninstallSilent then
+  begin
+    Log('忽略 /DATADIR：只在静默卸载时接受该测试参数');
+    Exit;
+  end;
+
+  T := ExpandConstant('{%TEMP}');
+  if T = '' then
+    Exit;
+  P := RemoveBackslashUnlessRoot(P);
+  T := RemoveBackslashUnlessRoot(T);
+  if Length(P) <= Length(T) + 1 then
+    Exit;
+  if CompareText(Copy(P, 1, Length(T)), T) <> 0 then
+    Exit;
+  if P[Length(T) + 1] <> '\' then
+    Exit;
+  if Pos('..', P) > 0 then
+    Exit;
+  Result := P;
+end;
+
 function InitializeUninstall(): Boolean;
 var
   Answer: Integer;
@@ -107,9 +257,14 @@ begin
   begin
     if RemoveUserData then
     begin
-      DataDir := ExpectedDataDir();
-      { 只删这个确切路径，别的一律不碰 }
-      if (DataDir <> '') and (CompareText(DataDir, ExpectedDataDir()) = 0) and DirExists(DataDir) then
+      DataDir := ResolveDeleteTarget();
+      if DataDir = '' then
+      begin
+        { 给了不接受的 /DATADIR：什么都不删，绝不改删默认目录 }
+        Log('拒绝删除数据：/DATADIR 不可接受（非静默卸载、不在 %TEMP% 内或含 ..）');
+        Exit;
+      end;
+      if (DataDir <> '') and (Pos(':', DataDir) > 0) and DirExists(DataDir) then
         DelTree(DataDir, True, True, True);
     end;
   end;

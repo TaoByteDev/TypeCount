@@ -174,36 +174,85 @@ Case "T9b 卸载后快捷方式清除" (-not (Test-Path $startMenu)) ("startMenu
 Case "T9c 启动项清除" (-not (Test-Path $startupLnk)) ("startupGone=" + (-not (Test-Path $startupLnk)))
 Case "T9d 静默卸载默认保留数据" (Test-Path $realData) ("realDataKept=" + (Test-Path $realData))
 
-# ---------- T10 卸载并删除数据（临时把真实数据目录挪开，测完立刻还原） ----------
-$realHashBefore = $null
-if (Test-Path (Join-Path $realData "stats.json")) {
-    $realHashBefore = (Get-FileHash (Join-Path $realData "stats.json")).Hash
-}
-$aside = "$realData.__verify_backup"
-$moved = $false
-try {
-    if (Test-Path $realData) {
-        Copy-Item $realData $aside -Recurse -Force
-        Rename-Item $realData "TypeCount.__verify_live" -ErrorAction Stop
-        $moved = $true
+# ---------- T10 卸载并删除数据（v1.4.7：只用独立临时目录，真实数据目录只读） ----------
+# 旧实现在这里 Rename-Item / Remove-Item 真实 %LOCALAPPDATA%\TypeCount，
+# 中途异常退出就会把用户数据留在 __verify_live 或直接删掉。现在改成：
+#   1) 真实数据目录只做「存在性 + 哈希」快照，全程不写、不改名、不删除；
+#   2) 删除数据的分支跑在本次独占的临时目录里，靠安装器的 /DATADIR 测试钩子重定向；
+#   3) 安装包不支持该钩子时记 SKIP，绝不退回「删默认目录」——那会真的删用户数据。
+$realData = Join-Path $env:LOCALAPPDATA "TypeCount"
+function Get-DataSnapshot($dir) {
+    $snap = [ordered]@{ Exists = (Test-Path -LiteralPath $dir); Files = @{} }
+    if ($snap.Exists) {
+        foreach ($f in (Get-ChildItem -LiteralPath $dir -File -Recurse -ErrorAction SilentlyContinue)) {
+            $rel = $f.FullName.Substring($dir.Length).TrimStart('\')
+            $snap.Files[$rel] = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash
+        }
     }
-    New-Item -ItemType Directory -Force $realData | Out-Null
-    [System.IO.File]::WriteAllText((Join-Path $realData "stats.json"), '{"probe":1}')
-    $rcI = Run $setup @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/LOG=$(Join-Path $work 'install4.log')", "/DIR=$appDir", "/TASKS=")
-    & (Join-Path $appDir "unins000.exe") /VERYSILENT /SUPPRESSMSGBOXES /NORESTART "/DELETEDATA=1" | Out-Null
-    Start-Sleep -Seconds 6
-    $dataGone = -not (Test-Path $realData)
-    Case "T10 卸载时选择删除数据" ((-not $rcI.TimedOut) -and ($rcI.ExitCode -eq 0) -and $dataGone) ("install" + (RcText $rcI) + " dataGone=$dataGone")
-} finally {
-    if ($moved) {
-        if (Test-Path $realData) { Remove-Item $realData -Recurse -Force }
-        Rename-Item "$realData.__verify_live" "TypeCount" -ErrorAction SilentlyContinue
-    }
-    if (Test-Path $aside) { Remove-Item $aside -Recurse -Force }
+    return $snap
 }
-if ($realHashBefore) {
-    $realHashAfter = (Get-FileHash (Join-Path $realData "stats.json")).Hash
-    Case "T10b 真实用户数据已原样还原" ($realHashBefore -eq $realHashAfter) ("hashSame=" + ($realHashBefore -eq $realHashAfter))
+$realBefore = Get-DataSnapshot $realData
+
+# 本次独占临时根目录：名字带 pid 和时间戳，只清理这一个目录
+$tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("tc_verify_" + $PID + "_" + (Get-Date -Format "yyyyMMdd-HHmmss-fff"))
+New-Item -ItemType Directory -Force $tmpRoot | Out-Null
+$probeData = Join-Path $tmpRoot "probe_data"
+$outsideProbe = Join-Path $work "outside_probe_data"     # 故意放在 %TEMP% 之外，用来验证钩子会拒绝
+
+$issSrc = Get-Content (Join-Path $root "packaging\installer.iss") -Raw -Encoding utf8
+$hasDataDirHook = $issSrc -match 'DATADIR'
+
+if (-not $hasDataDirHook) {
+    # 旧安装包：跑 /DELETEDATA=1 就是删默认目录，也就是真实用户数据 → 一律不跑
+    Case "T10 卸载时选择删除数据" $false "SKIP-NOT-RUN：installer.iss 没有 /DATADIR 测试钩子，跑了会误删真实数据目录（这是保护，不是失败原因）"
+    Case "T10b 真实用户数据未被触碰" ((Get-DataSnapshot $realData).Exists -eq $realBefore.Exists) "hook=$hasDataDirHook realExists=$($realBefore.Exists)"
+} else {
+    try {
+        $rcI = Run $setup @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/LOG=$(Join-Path $work 'install4.log')", "/DIR=$appDir", "/TASKS=")
+
+        # --- T10 删除数据：只在临时探针目录里删 ---
+        New-Item -ItemType Directory -Force $probeData | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $probeData "stats.json"), '{"probe":1}')
+        & (Join-Path $appDir "unins000.exe") /VERYSILENT /SUPPRESSMSGBOXES /NORESTART "/DELETEDATA=1" "/DATADIR=$probeData" | Out-Null
+        Start-Sleep -Seconds 6
+        $probeGone = -not (Test-Path -LiteralPath $probeData)
+        Case "T10 卸载时选择删除数据（临时探针目录）" ((-not $rcI.TimedOut) -and ($rcI.ExitCode -eq 0) -and $probeGone) ((RcText $rcI) + " probeGone=$probeGone probe=$probeData")
+
+        # --- T10c /DATADIR 指向 %TEMP% 之外必须被拒绝，且不得回退去删默认目录 ---
+        $rcI2 = Run $setup @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/LOG=$(Join-Path $work 'install5.log')", "/DIR=$appDir", "/TASKS=")
+        New-Item -ItemType Directory -Force $outsideProbe | Out-Null
+        $marker = Join-Path $outsideProbe "marker.txt"
+        [System.IO.File]::WriteAllText($marker, "keep")
+        & (Join-Path $appDir "unins000.exe") /VERYSILENT /SUPPRESSMSGBOXES /NORESTART "/DELETEDATA=1" "/DATADIR=$outsideProbe" | Out-Null
+        Start-Sleep -Seconds 6
+        $markerKept = Test-Path -LiteralPath $marker
+        Case "T10c 越界 /DATADIR 被拒绝且标记文件保留" ((-not $rcI2.TimedOut) -and $markerKept) ((RcText $rcI2) + " markerKept=$markerKept path=$outsideProbe")
+    } finally {
+        # 只清本次自己建的临时根目录；名字和位置都对不上就只报错不删
+        if (Test-Path -LiteralPath $tmpRoot) {
+            $inTemp = $tmpRoot.StartsWith([System.IO.Path]::GetTempPath(), [System.StringComparison]::OrdinalIgnoreCase)
+            if ($inTemp -and (Split-Path -Leaf $tmpRoot) -like "tc_verify_*") {
+                try { Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction Stop }
+                catch { Say ("清理临时目录失败（未扩大范围）：" + $_.Exception.Message) }
+            } else {
+                Say ("拒绝清理临时目录（不在 %TEMP% 或名字不符）：" + $tmpRoot)
+            }
+        }
+    }
+
+    # --- T10b 真实数据目录：文件集合与哈希都必须和开始时完全一致 ---
+    $realAfter = Get-DataSnapshot $realData
+    $sameExist = ($realAfter.Exists -eq $realBefore.Exists)
+    $sameSet = (($realAfter.Files.Keys | Sort-Object) -join '|') -eq (($realBefore.Files.Keys | Sort-Object) -join '|')
+    $sameHash = $true
+    foreach ($k in $realBefore.Files.Keys) {
+        if ($realAfter.Files[$k] -ne $realBefore.Files[$k]) { $sameHash = $false }
+    }
+    Case "T10b 真实用户数据未被触碰" ($sameExist -and $sameSet -and $sameHash) ("exists=$sameExist files=$sameSet hash=$sameHash count=" + $realBefore.Files.Count)
+
+    # 旧实现留下的痕迹也不该出现
+    $leftovers = @(Get-ChildItem -LiteralPath (Split-Path -Parent $realData) -Filter "TypeCount.__verify*" -ErrorAction SilentlyContinue)
+    Case "T10d 无 __verify 残留目录" ($leftovers.Count -eq 0) ("leftovers=" + (($leftovers | ForEach-Object Name) -join ","))
 }
 
 # ---------- T11 依赖与内容审计 ----------

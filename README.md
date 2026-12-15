@@ -74,9 +74,15 @@ Windows 11 可能把它收进了任务栏右下角的「^」里，拖到任务�
 
 ## 系统要求
 
-- Windows 10 / 11（64 位）
+- Windows 10 / 11（64 位）——安装程序会挡住 Windows 7 / 8.1
 - 约 40 MB 磁盘空间
 - 不需要联网，不需要 Python，不需要管理员权限
+
+## 许可证
+
+TypeCount 使用 **GNU General Public License v3.0**（GPL-3.0），全文见仓库根目录 [LICENSE](LICENSE)。
+
+用到的第三方组件（Python、Tcl/Tk、PyInstaller、Inno Setup、Pillow）各自的许可证与商标归属见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。第三方版权声明一律原样保留，本项目不改写。
 
 ## 开发者看这里
 

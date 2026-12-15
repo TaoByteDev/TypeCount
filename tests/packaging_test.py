@@ -210,6 +210,173 @@ def case_soak_dir_isolated():
           "build设置=%s soak_test支持=%s" % (build_ok, test_ok))
 
 
+def case_verify_real_data_untouched():
+    """v1.4.7：verify.ps1 的 T10 绝不能碰真实数据目录。
+
+    上一版会 Rename-Item / Remove-Item / Copy-Item %LOCALAPPDATA%\\TypeCount，
+    中途异常退出就把用户数据挪走或删掉。这里做结构化静态检查：
+    真实数据目录只允许出现在「读」的位置（Test-Path / Get-FileHash / Get-ChildItem 快照）。
+    """
+    v = text(VERIFY)
+    lines = v.splitlines()
+    banned = ("Rename-Item", "Remove-Item", "Copy-Item", "Move-Item",
+              "Set-Content", "New-Item", "DelTree")
+    hits = []
+    for i, ln in enumerate(lines, 1):
+        if any(k in ln for k in banned) and "realData" in ln:
+            # 只读的 Get-ChildItem / Test-Path 不算
+            hits.append("%d:%s" % (i, ln.strip()))
+    check("verify-no-write-to-real-data", not hits, "可疑行=%s" % (hits or "无"))
+
+    # 真实数据目录必须出现在「快照」和「原样比对」里
+    has_snapshot = "function Get-DataSnapshot" in v
+    has_compare = "T10b 真实用户数据未被触碰" in v
+    check("verify-real-data-snapshot", has_snapshot and has_compare,
+          "snapshot=%s compare=%s" % (has_snapshot, has_compare))
+
+    # 删数据分支必须走独占临时目录 + /DATADIR 钩子，且钩子缺失时不许退化成删默认目录
+    check("verify-t10-uses-temp-probe",
+          ("GetTempPath()" in v) and ("tc_verify_" in v) and ("/DATADIR=$probeData" in v),
+          "tempPath=%s probe=%s datadir=%s"
+          % ("GetTempPath()" in v, "tc_verify_" in v, "/DATADIR=$probeData" in v))
+    check("verify-t10-refuses-without-hook",
+          ("hasDataDirHook" in v) and ("SKIP-NOT-RUN" in v),
+          "hook检查=%s 跳过标记=%s" % ("hasDataDirHook" in v, "SKIP-NOT-RUN" in v))
+
+    # 清理临时目录要有双重限制：必须在 %TEMP% 内、名字必须 tc_verify_*
+    check("verify-temp-cleanup-guarded",
+          ("Split-Path -Leaf $tmpRoot" in v) and ("拒绝清理临时目录" in v),
+          "名字校验=%s 拒绝分支=%s" % ("Split-Path -Leaf $tmpRoot" in v, "拒绝清理临时目录" in v))
+
+
+def case_verify_probe_runtime():
+    """运行检查（真文件系统，模拟 verify 的探针命名/清理约定）。
+
+    真正跑安装器删数据要构建安装包，本轮禁止；这里验证的是「临时探针目录」
+    这套约定本身在真实文件系统上不会波及用户数据目录。
+    """
+    import shutil
+    real = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "TypeCount")
+    before = sorted(os.listdir(real)) if os.path.isdir(real) else None
+
+    probe = tempfile.mkdtemp(prefix="tc_verify_test_")
+    try:
+        with open(os.path.join(probe, "stats.json"), "w", encoding="utf-8") as f:
+            f.write('{"probe":1}')
+        in_temp = os.path.realpath(probe).lower().startswith(
+            os.path.realpath(tempfile.gettempdir()).lower())
+        leaf_ok = os.path.basename(probe).startswith("tc_verify_")
+        check("probe-dir-convention", in_temp and leaf_ok,
+              "path=%s inTemp=%s leaf=%s" % (probe, in_temp, leaf_ok))
+    finally:
+        shutil.rmtree(probe, ignore_errors=True)
+    check("probe-dir-cleaned", not os.path.exists(probe), probe)
+
+    after = sorted(os.listdir(real)) if os.path.isdir(real) else None
+    check("probe-run-user-data-unchanged", before == after,
+          "before=%s after=%s" % (before, after))
+
+
+def case_build_toolchain_detect():
+    """v1.4.7：build.ps1 不得写死个人机器上的 Python / ISCC 绝对路径。"""
+    b = text(BUILD)
+    head = "\n".join(b.splitlines()[:30])
+    check("build-no-hardcoded-python",
+          ("$Python = \"C:\\Users\\" not in b) and ("$Python = \"\"" in head),
+          "写死绝对路径=%s 默认空=%s"
+          % ("$Python = \"C:\\Users\\" in b, "$Python = \"\"" in head))
+    check("build-python-autodetect",
+          ("function Find-Python" in b) and ("function Test-PythonExe" in b)
+          and ("py.exe" in b) and ("Programs\\Python\\Python3*" in b),
+          "Find-Python=%s py启动器=%s 常见路径=%s"
+          % ("function Find-Python" in b, "py.exe" in b, "Programs\\Python\\Python3*" in b))
+    check("build-tool-missing-hint",
+          ("找不到可用的 Python 3" in b) and ("https://www.python.org/downloads/windows/" in b)
+          and ("找不到 Inno Setup 6 的编译器" in b),
+          "python提示=%s 下载地址=%s iscc提示=%s"
+          % ("找不到可用的 Python 3" in b,
+             "https://www.python.org/downloads/windows/" in b,
+             "找不到 Inno Setup 6 的编译器" in b))
+    check("build-tool-override",
+          ("-Python 指定的解释器用不了" in b) and ("function Find-Iscc" in b),
+          "坏参数报错=%s iscc探测=%s"
+          % ("-Python 指定的解释器用不了" in b, "function Find-Iscc" in b))
+    # 真的跑一次 -DryRun，确认自动探测能挑出解释器
+    r = subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+         "-File", BUILD, "-DryRun"],
+        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
+    out = r.stdout.decode("utf-8", "replace")
+    check("build-dryrun-detects-python",
+          r.returncode == 0 and ("python = " in out) and ("(v3." in out),
+          "rc=%s 尾部=%s" % (r.returncode, out.strip().splitlines()[-1:] or ""))
+
+
+def case_installer_hardened():
+    """v1.4.7：installer.iss 的 AppMutex 等价检测 / MinVersion / 运行中处理 / 测试钩子。"""
+    iss = text(os.path.join(PKG, "installer.iss"))
+    iss_lines = iss.splitlines()
+    # 说明性注释里会出现 "AppMutex" 这个词，真正要断的是没把它当指令用
+    directive = [ln for ln in iss_lines
+                 if ln.strip().startswith("AppMutex=")]
+    check("iss-no-static-appmutex", not directive,
+          "静态 AppMutex 指令=%s（程序互斥量名随数据目录变化，静态名对不上）" % directive)
+    check("iss-mutex-equivalent",
+          ("function AppMutexName" in iss) and ("CheckForMutexes" in iss)
+          and ("2166136261" in iss) and ("16777619" in iss),
+          "算名字=%s CheckForMutexes=%s FNV常量=%s"
+          % ("function AppMutexName" in iss, "CheckForMutexes" in iss,
+             ("2166136261" in iss and "16777619" in iss)))
+    check("iss-minversion", "MinVersion=10.0" in iss, "MinVersion=10.0 -> %s" % ("MinVersion=10.0" in iss))
+    check("iss-running-instance-handling",
+          ("function InitializeSetup" in iss) and ("--stop" in iss)
+          and ("WizardSilent" in iss) and ("WaitTypeCountExit" in iss),
+          "InitializeSetup=%s --stop=%s 静默分支=%s"
+          % ("function InitializeSetup" in iss, "--stop" in iss, "WizardSilent" in iss))
+    check("iss-datadir-test-hook-guarded",
+          ("{param:DATADIR|}" in iss) and ("UninstallSilent" in iss)
+          and ("{%TEMP}" in iss) and ("拒绝删除数据" in iss),
+          "钩子=%s 仅静默=%s 限TEMP=%s 拒绝分支=%s"
+          % ("{param:DATADIR|}" in iss, "UninstallSilent" in iss,
+             "{%TEMP}" in iss, "拒绝删除数据" in iss))
+    raw = read(os.path.join(PKG, "installer.iss"))
+    check("iss-bom", raw.startswith(b"\xef\xbb\xbf"), "前 3 字节=%s" % raw[:3].hex())
+
+
+def case_license_and_notices():
+    """v1.4.7：GPL-3.0 正文 + 第三方声明，且不擅改第三方版权文本。"""
+    lic_path = os.path.join(ROOT, "LICENSE")
+    if not os.path.isfile(lic_path):
+        check("license-exists", False, "缺 LICENSE")
+        return
+    lic = open(lic_path, encoding="utf-8").read()
+    checks = [
+        ("GNU GENERAL PUBLIC LICENSE" in lic),
+        ("Version 3, 29 June 2007" in lic),
+        ("END OF TERMS AND CONDITIONS" in lic),
+        ("How to Apply These Terms" in lic),
+        (len(lic) > 30000),
+    ]
+    check("license-is-gpl3", all(checks), "长度=%d 各项=%s" % (len(lic), checks))
+
+    notices = os.path.join(ROOT, "THIRD_PARTY_NOTICES.md")
+    if not os.path.isfile(notices):
+        check("third-party-notices", False, "缺 THIRD_PARTY_NOTICES.md")
+        return
+    nt = open(notices, encoding="utf-8").read()
+    need = ["Python", "Tcl/Tk", "PyInstaller", "Inno Setup", "Pillow"]
+    missing = [k for k in need if k not in nt]
+    check("third-party-notices", not missing, "缺=%s" % (missing or "无"))
+    # 明确写清「不改第三方版权声明」，避免有人顺手改许可文本
+    check("notices-no-license-rewrite",
+          "不修改" in nt and ("版权声明" in nt),
+          "含不改声明=%s" % ("不修改" in nt and "版权声明" in nt))
+    readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
+    check("readme-mentions-license",
+          ("LICENSE" in readme) and ("GPL" in readme),
+          "README 指向许可证=%s" % (("LICENSE" in readme) and ("GPL" in readme)))
+
+
 def case_release_docs():
     """v1.4.7 发行准备：普通用户文档齐全 + 发行脚本不写死版本号。"""
     want = ["README.md", os.path.join("docs", "INSTALL.md"),
@@ -260,6 +427,11 @@ def main():
     case_quote_arg_keeps_dir_form()
     case_soak_dir_isolated()
     case_release_docs()
+    case_verify_real_data_untouched()
+    case_verify_probe_runtime()
+    case_build_toolchain_detect()
+    case_installer_hardened()
+    case_license_and_notices()
 
     failed = [n for n, ok in RESULTS if not ok]
     print("\n共 %d 条，失败 %d 条" % (len(RESULTS), len(failed)))

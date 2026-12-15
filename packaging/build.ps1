@@ -6,11 +6,16 @@
 #
 # 注意：本文件必须保存为 UTF-8 with BOM，否则 Windows PowerShell 5.1 会按 ANSI 解码中文。
 param(
-    [string]$Python = "C:\Users\38251\AppData\Local\Programs\Python\Python313\python.exe",
-    [string]$Iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+    # v1.4.7 发行准备：默认不再写死个人机器上的 Python 绝对路径，
+    # 留空则自动探测（-Python 显式指定时优先用它）。
+    [string]$Python = "",
+    # 同理，ISCC 留空则自动探测，-Iscc 可覆盖。
+    [string]$Iscc = "",
     [switch]$SkipTests,
     [switch]$DryRun,
-    [int]$TestTimeoutSec = 600
+    [int]$TestTimeoutSec = 600,
+    # 低于这个版本直接停：tkinter / PyInstaller 在当前工具链上验证过的是 3.9+
+    [int]$MinPythonMinor = 9
 )
 
 $ErrorActionPreference = "Stop"
@@ -31,11 +36,175 @@ function Log($msg) {
     Add-Content -Path $log -Value $line -Encoding utf8
 }
 
+# ---------------------------------------------------------------- 工具链探测
+# v1.4.7：以前 param 里写死 C:\Users\<某人>\...\python.exe，别人拿到脚本第一步就报
+# 「找不到 Python」。现在默认自动探测，找不到时把「试过哪些位置」全列出来。
+
+function Test-PythonExe([string]$Path) {
+    # 返回 @{Path;Version;Major;Minor} 或 $null。
+    # 真的跑一次解释器才算数，避免把 Windows 应用商店的 python.exe 占位程序当可用。
+    if (-not $Path) { return $null }
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    $out = & $Path -c "import sys; print('%d.%d' % (sys.version_info[0], sys.version_info[1]))" 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $out) { return $null }
+    $v = ([string]($out | Select-Object -First 1)).Trim()
+    if ($v -notmatch '^(\d+)\.(\d+)$') { return $null }
+    return @{ Path = (Resolve-Path -LiteralPath $Path).Path; Version = $v; Major = [int]$Matches[1]; Minor = [int]$Matches[2] }
+}
+
+function Test-PyInstallerOk([string]$PythonExe) {
+    & $PythonExe -m PyInstaller --version *> $null
+    return ($LASTEXITCODE -eq 0)
+}
+
+function Find-Python([string]$Explicit) {
+    # 收集所有能跑的解释器，再按「谁装了 PyInstaller 就用谁」挑一个：
+    # 机器上常常同时有多个 Python（商店占位程序、虚拟环境、独立安装版），
+    # 光看 PATH 顺序容易挑到一个没装打包依赖的。
+    $valid = New-Object System.Collections.ArrayList
+    $tried = New-Object System.Collections.ArrayList
+
+    if ($Explicit) {
+        $r = Test-PythonExe $Explicit
+        if ($r) { return $r }      # 显式指定优先，不再挑
+        # 显式指定了却跑不起来，直接报错，不要偷偷换成别的解释器
+        throw @"
+-Python 指定的解释器用不了：$Explicit
+
+可能原因：路径写错、文件不存在、或者它不是真正的 Python 3（应用商店占位程序会这样）。
+检查：& "$Explicit" -c "import sys; print(sys.version)"
+"@
+    }
+
+    foreach ($n in @("python.exe", "python3.exe")) {
+        $c = Get-Command $n -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($c -and $c.Source) {
+            $r = Test-PythonExe $c.Source
+            if ($r) { [void]$valid.Add($r) }
+            else { [void]$tried.Add("$($c.Source)（PATH 里的 $n，跑不起来——可能是应用商店占位程序）") }
+        }
+    }
+
+    $py = Get-Command py.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($py -and $py.Source) {
+        $out = & $py.Source -3 -c "import sys; print(sys.executable)" 2>$null
+        if ($LASTEXITCODE -eq 0 -and $out) {
+            $r = Test-PythonExe ([string]($out | Select-Object -First 1)).Trim()
+            if ($r) { [void]$valid.Add($r) }
+        }
+        if ($valid.Count -eq 0) { [void]$tried.Add("py -3（Python 启动器存在，但拿不到可用的 3.x 解释器）") }
+    }
+
+    $globs = @(
+        (Join-Path $env:LOCALAPPDATA "Programs\Python\Python3*\python.exe"),
+        (Join-Path $env:ProgramFiles "Python3*\python.exe"),
+        (Join-Path ${env:ProgramFiles(x86)} "Python3*\python.exe"),
+        "C:\Python3*\python.exe"
+    )
+    foreach ($g in $globs) {
+        if (-not $g) { continue }
+        $hits = Get-ChildItem -Path $g -ErrorAction SilentlyContinue | Sort-Object FullName -Descending
+        foreach ($h in $hits) {
+            $r = Test-PythonExe $h.FullName
+            if ($r) { [void]$valid.Add($r) }
+            else { [void]$tried.Add("$($h.FullName)（常见安装位置，跑不起来）") }
+        }
+    }
+
+    if ($valid.Count -gt 0) {
+        foreach ($v in $valid) {
+            if (Test-PyInstallerOk $v.Path) {
+                Log ("挑中装了 PyInstaller 的 Python：{0} (v{1})" -f $v.Path, $v.Version)
+                return $v
+            }
+        }
+        Log ("没有哪个 Python 装了 PyInstaller，先用第一个：{0} (v{1})" -f $valid[0].Path, $valid[0].Version)
+        return $valid[0]
+    }
+
+    $list = if ($tried.Count -gt 0) { ($tried | ForEach-Object { "  - $_" }) -join "`n" } else { "  （没有找到任何候选）" }
+    throw @"
+找不到可用的 Python 3。
+
+已尝试：
+$list
+
+怎么办：
+  1) 装 Python 3.9 或更新版本：https://www.python.org/downloads/windows/
+     安装时勾选 "Add python.exe to PATH"，并保留 tcl/tk（默认包含）。
+  2) 已经装了但没进 PATH，就直接指定：
+     pwsh -File packaging\build.ps1 -Python "C:\路径\python.exe"
+"@
+}
+
+function Assert-Tkinter([string]$PythonExe) {
+    & $PythonExe -c "import tkinter" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        throw @"
+这个 Python 没有 tkinter，打出来的程序会开不了界面。
+
+$PythonExe
+
+怎么办：Windows 官方安装包默认带 tkinter，请重装并保留 "tcl/tk and IDLE" 组件。
+自定义编译的 Python 需要单独装 tcl/tk。
+"@
+    }
+}
+
+function Find-Iscc([string]$Explicit) {
+    $cands = New-Object System.Collections.ArrayList
+    if ($Explicit) { [void]$cands.Add($Explicit) }
+    [void]$cands.Add((Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"))
+    $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd -and $cmd.Source) { [void]$cands.Add($cmd.Source) }
+    [void]$cands.Add((Join-Path $env:ProgramFiles "Inno Setup 6\ISCC.exe"))
+    [void]$cands.Add((Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"))
+    foreach ($c in $cands) {
+        if ($c -and (Test-Path -LiteralPath $c)) { return (Resolve-Path -LiteralPath $c).Path }
+    }
+    $list = ($cands | Where-Object { $_ } | ForEach-Object { "  - $_" }) -join "`n"
+    throw @"
+找不到 Inno Setup 6 的编译器 ISCC.exe。
+
+已尝试：
+$list
+
+怎么办：
+  1) 装 Inno Setup 6：https://jrsoftware.org/isdl.php
+  2) 装在别处就指定：
+     pwsh -File packaging\build.ps1 -Iscc "C:\路径\ISCC.exe"
+"@
+}
+
+function Assert-PyInstaller([string]$PythonExe) {
+    $ver = & $PythonExe -m PyInstaller --version 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw @"
+这个 Python 里没有 PyInstaller。
+
+$PythonExe
+
+怎么办：
+  "$PythonExe" -m pip install --upgrade pyinstaller
+"@
+    }
+    return ([string]($ver | Select-Object -First 1)).Trim()
+}
+
 Log "== TypeCount 打包开始 =="
 Log "root = $root"
-Log "python = $Python"
 Log "SkipTests = $SkipTests ; DryRun = $DryRun ; TestTimeoutSec = $TestTimeoutSec"
-if (-not (Test-Path $Python)) { throw "找不到 Python: $Python" }
+
+Log "-- 工具链检查"
+$pyInfo = Find-Python $Python
+$Python = $pyInfo.Path
+Log ("python = {0}  (v{1})" -f $Python, $pyInfo.Version)
+$minMinor = $MinPythonMinor
+if ($pyInfo.Major -lt 3 -or ($pyInfo.Major -eq 3 -and $pyInfo.Minor -lt $minMinor)) {
+    throw ("Python 版本太低：{0}（要求 3.{1}+）。请升级 Python 后重试。" -f $pyInfo.Version, $minMinor)
+}
+Assert-Tkinter $Python
+Log "tkinter = OK"
 
 # 0) 语法与版本
 Log "-- 版本检查"
@@ -84,6 +253,14 @@ if ($DryRun) {
         Log ("TESTS=WOULD_RUN suites={0}" -f $suites.Count)
         foreach ($s in $suites) { Log ("  would run " + $s.Name) }
     }
+    # 试一下 ISCC 能不能找到（找不到只提示，不打包就不会失败）
+    try {
+        $probeIscc = Find-Iscc $Iscc
+        Log "TOOLCHAIN iscc = $probeIscc"
+    } catch {
+        Log "TOOLCHAIN iscc = 未找到（真打包时会失败并给出安装提示）"
+    }
+    Log "TOOLCHAIN pyinstaller = 未检查（DryRun 不打包）"
     Log "DRY-RUN 结束：未执行测试、未清理目录、未打包"
     exit 0
 }
@@ -125,7 +302,10 @@ if ($SkipTests) {
     }
 }
 
-if (-not (Test-Path $Iscc)) { throw "找不到 ISCC: $Iscc" }
+$Iscc = Find-Iscc $Iscc
+Log "iscc = $Iscc"
+$piVer = Assert-PyInstaller $Python
+Log "pyinstaller = $piVer"
 
 # 1) 清旧产物
 Log "-- 清理 build / dist / dist-installer"
