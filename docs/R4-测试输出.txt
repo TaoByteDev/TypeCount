@@ -1,0 +1,196 @@
+=== [1] tests\soak_metrics_test.py（新增，纯离线）2026-12-16T07:36:40 ===
+== S1 不跨午夜 ==
+== S2 跨午夜（复现 2026-12-14 那次 24h 的形态）==
+== S3 连续多日 ==
+== S4 日期切换前后写入（真实 Store 落盘）==
+== S5 异常退出后恢复 ==
+== S6 重复写入 / 重复统计 ==
+== S7 保存数与累计不一致（写盘滞后）==
+== S8 文件写入失败（真实 save 失败路径）==
+== S9 内存采样异常 ==
+== S10 中断后重读报告 ==
+
+== 汇总 ==
+PASS 53 / FAIL 0
+CLEANUP-OK 1 dirs
+RESULT: ALL EXPECTED
+CLEANUP-OK 1 dirs
+exit=0
+
+=== [2] tests\soak_test.py --minutes 1（构建关卡的短跑，非长跑） ===
+== 开始长跑：1.0 分钟，8.0 键/秒，数据目录 C:\Users\38251\AppData\Local\Temp\tc_soak_qjfdmu9b
+ elapsed  privateMB       wsMB     cpu%      saved     jsonKB
+     6.0      12.59      22.55     0.52         40        0.2
+    12.0      12.59      22.56     0.39         81        0.2
+    18.0      12.59      22.57     0.35        122        0.2
+    24.0      12.59      22.58     0.26        162        0.2
+    30.0      12.55      22.58     0.21        202        0.2
+    36.0      12.55      22.60     0.22        282        0.2
+    42.0      12.55      22.60     0.19        322        0.2
+    48.0      12.55      22.61     0.16        362        0.2
+    54.0      12.55      22.62     0.14        402        0.2
+    60.0      12.55      22.63     0.13        442        0.2
+
+== 结果 ==
+发出按键   : 480
+落盘累计   : 480
+磁盘合计   : 480（所有日期桶之和，长跑完整性看这个）
+当天桶     : 2026-12-16 = 480（只用于日报表，不参与完整性判定）
+  2026-12-16 : 480
+跨日容差   : ≤ 41 个键（kps × flush）
+跑时长     : 1.0 分钟（2026-12-16 07:36:40 → 2026-12-16 07:37:40）
+计数校验   : 通过，发出 480 = 落盘累计 480 = 磁盘合计 480；其中 2026-12-16 那天桶 480，跨日归属容差 ≤ 41 个键
+内存校验   : 通过，首段 12.59 MB / 末段 12.55 MB / 差 -0.04 MB；回归 跨度仅 1 分钟，不做 24h 外推；预算 1.5 MB/24h；异常样本 0 个
+写盘失败   : error.log 中 0 条（与丢键分开统计）
+RESULT: ALL EXPECTED
+CLEANUP-OK 1 dirs
+exit=0
+
+=== [3] tests\packaging_test.py ===
+build-bom                      : PASS 前 3 字节=efbbbf（Windows PowerShell 5.1 需要 BOM 才不会按 ANSI 解码中文）
+build-skip-tests-wired         : PASS if=True hasSkipLog=True
+build-tests-default-run        : PASS runLog=True exec=True throwOnFail=True
+verify-run-no-blind-wait       : PASS usesExec=True Run体用Invoke-Child=True
+verify-timeout-case            : PASS T12a 存在=True
+exec-return-fields             : PASS 四字段齐=True
+exec-kills-tree                : PASS taskkill /T=True
+run-timeout-kills              : PASS 耗时3.7s 输出=T=True EC= R=True S=3.34
+run-real-exitcode              : PASS T=False EC=7
+run-tree-kill                  : PASS 标记文件存在=False 输出=T=True R=True
+build-dryrun-plans-tests       : PASS rc=0 含计划=True
+build-skip-marker              : PASS rc=0 含SKIPPED=True
+verify-args-not-pre-quoted     : PASS 手动引号=False 裸传=True
+quote-arg-dir-form             : PASS 得到 "/DIR=C:\a b\c d"
+soak-dir-isolated              : PASS build设置=True soak_test支持=True
+release-docs-exist             : PASS 缺/太短=[]
+readme-user-first              : PASS 前 60 行含安装包名=True 无 git/pip 前置=True
+checklist-separates-stages     : PASS 两条边界说明都在=True
+verify-report-version-not-hardcoded : PASS 写死=False 读版本=True
+verify-bom                     : PASS 前 3 字节=efbbbf
+verify-no-write-to-real-data   : PASS 可疑行=无
+verify-real-data-snapshot      : PASS snapshot=True compare=True
+verify-t10-uses-temp-probe     : PASS tempPath=True probe=True datadir=True
+verify-t10-refuses-without-hook : PASS hook检查=True 跳过标记=True
+verify-temp-cleanup-guarded    : PASS PID名字校验=True 拒绝分支=True
+verify-no-whole-build_test-delete : PASS 旧整删=False 旧固定目录=False
+verify-workdir-unique          : PASS 唯一目录=True 记录在案=True
+verify-outside-probe-cleanup   : PASS 函数=True 前缀=True 拒绝分支=True
+verify-trap-cleanup            : PASS trap=True 文案=True
+verify-junction-case           : PASS 用例=True 建联接=True
+probe-dir-convention           : PASS path=C:\Users\38251\AppData\Local\Temp\tc_verify_test_nh31g6dl inTemp=True leaf=True
+probe-dir-cleaned              : PASS C:\Users\38251\AppData\Local\Temp\tc_verify_test_nh31g6dl
+probe-run-user-data-unchanged  : PASS before=['stats.json'] after=['stats.json']
+build-no-hardcoded-python      : PASS 写死绝对路径=False 默认空=True
+build-python-autodetect        : PASS Find-Python=True py启动器=True 常见路径=True
+build-tool-missing-hint        : PASS python提示=True 下载地址=True iscc提示=True
+build-tool-override            : PASS 坏参数报错=True iscc探测=True
+build-dryrun-detects-python    : PASS rc=0 尾部=['[07:38:08] DRY-RUN 结束：未执行测试、未清理目录、未打包']
+iss-no-static-appmutex         : PASS 静态 AppMutex 指令=[]（程序互斥量名随数据目录变化，静态名对不上）
+iss-mutex-equivalent           : PASS 算名字=True CheckForMutexes=True FNV常量=True
+iss-minversion                 : PASS MinVersion=10.0 -> True
+iss-running-instance-handling  : PASS InitializeSetup=True --stop=True 静默分支=True
+iss-datadir-test-hook-guarded  : PASS 钩子=True 仅静默=True 限TEMP=True 拒绝分支=True
+iss-datadir-normalized         : PASS 规范化函数=True 斜杠归一=True 拒绝..=True 拒绝UNC=True
+iss-datadir-tc-prefix          : PASS 只接受 tc_ 前缀=True
+iss-datadir-no-reparse         : PASS 重解析点检测=True 卷根起查=True 内部扫描=True 删除前复查=True
+iss-scantree-depth-refuses     : PASS 到底拒绝=True 旧跳过写法已移除=True
+iss-scantree-budget-kept       : PASS 预算递减=True 超预算拒绝=True
+iss-uninstall-uses-own-root    : PASS 区分正常卸载=True 用自己的链=True
+iss-uninstall-default-keeps    : PASS 默认路径=True 默认保留询问=True
+iss-bom                        : PASS 前 3 字节=efbbbf
+license-is-gpl3                : PASS 长度=35116 各项=[True, True, True, True, True]
+third-party-notices            : PASS 缺=无
+notices-no-license-rewrite     : PASS 含不改声明=True
+readme-mentions-license        : PASS README 指向许可证=True
+
+共 55 条，失败 0 条
+RESULT: ALL EXPECTED
+exit=0
+
+=== [4] tests\installer_probe_test.py ===
+D:\TypeCountWork\repo\tests\installer_probe_test.py:558: SyntaxWarning: invalid escape sequence '\l'
+  """建 root\l1\l2\... 这样的嵌套目录，返回最里层的路径。"""
+ISCC = C:\Users\38251\AppData\Local\Programs\Inno Setup 6\ISCC.exe
+iss-functions-extractable          : PASS 缺=无
+iss-utf8-not-ansi                  : PASS 按码点拆字节=True 无 ANSI 直转=True
+iss-compiles                       : PASS rc=0 产物=True 耗时=0.6s
+iss-compile-output-isolated        : PASS dist-installer 未被创建
+mutex-probe-build                  : PASS 编译成功
+mutex-probe-run                    : PASS 探针退出码=1 未安装任何文件
+mutex-name-matches-app             : PASS 安装器=Local\TypeCount_bf2b1e46 程序=Local\TypeCount_bf2b1e46
+fnv-matches-python                 : PASS 'abc': 1a47e90b/1a47e90b | '打字统计': 1e9aeaec/1e9aeaec | 'C:\\Users\\张三\\AppData\\Local\\TypeCount': b047d9ad/b047d9ad
+pathsafety-functions-extractable   : PASS 抽出 6 个函数 + ScanBudget
+pathsafety-junctions-buildable     : PASS 子级=True 假根=True 内部=True
+pathsafety-probe-build             : PASS 编译成功
+pathsafety-probe-run               : PASS 探针退出码=1 未安装任何文件
+canon-dot-and-dupsep               : PASS 得到=C:\Users\38251\AppData\Local\Temp\tc_iss_probe__rlwo0pao\tc_norm\tc_sub 期望=C:\Users\38251\AppData\Local\Temp\tc_iss_probe__rlwo0pao\tc_norm\tc_sub
+canon-dotdot-refused               : PASS 得到=FALSE
+canon-unc-refused                  : PASS 得到=FALSE
+canon-device-path-refused          : PASS 得到=FALSE
+canon-relative-refused             : PASS 相对=FALSE 盘符相对=FALSE
+canon-case-and-drive-alias         : PASS 得到=C:\Users\38251\AppData\Local\Temp\tc_iss_probe__rlwo0pao\tc_ok 期望=C:\Users\38251\AppData\Local\Temp\tc_iss_probe__rlwo0pao\tc_ok
+canon-8.3-alias                    : SKIP SKIP-NOT-RUN：该卷未启用 8.3 短名，无法验证
+chain-detects-child-junction       : PASS 得到=1
+chain-detects-root-junction        : PASS 得到=1
+chain-clean-path-ok                : PASS 得到=0
+chain-missing-segment-refused      : PASS 得到=1
+scan-detects-inner-junction        : PASS 得到=1
+scan-clean-ok                      : PASS 得到=0
+scan-empty-dir-is-clean            : PASS 空目录可枚举=干净；得到=0
+validate-accepts-clean-tc-dir      : PASS 得到=C:\Users\38251\AppData\Local\Temp\tc_iss_probe__rlwo0pao\tc_ok 原因=
+validate-refuses-outside-temp      : PASS 得到='' 原因=不在 %TEMP% 之内
+validate-refuses-non-tc-leaf       : PASS 得到=''
+validate-refuses-temp-itself       : PASS 得到=''
+validate-refuses-when-temp-is-junction : PASS 得到='' 原因=路径链上存在目录联接/符号链接或无法确认（含卷根、%TEMP% 及其上级）：C:\Users\38251\AppData\Local\Temp\tc_iss_probe__rlwo0pao\tc_fakeroot\tc_x
+validate-accepts-empty-dir         : PASS 空目录可枚举即接受；得到=C:\Users\38251\AppData\Local\Temp\tc_iss_probe__rlwo0pao\tc_empty 期望=C:\Users\38251\AppData\Local\Temp\tc_iss_probe__rlwo0pao\tc_empty
+validate-refuses-dotdot-candidate  : PASS 得到=''
+validate-refuses-unc-candidate     : PASS 得到=''
+validate-accepts-dot-segment       : PASS 得到=C:\Users\38251\AppData\Local\Temp\tc_iss_probe__rlwo0pao\tc_ok 期望=C:\Users\38251\AppData\Local\Temp\tc_iss_probe__rlwo0pao\tc_ok
+validate-refuses-inner-junction    : PASS 得到=''
+pathsafety-outside-data-intact     : PASS keep.txt 存在=True
+depth-functions-extractable        : PASS 抽出 6 个函数 + ScanBudget
+depth-junctions-buildable          : PASS 第7层=True 第8层=True 第9层=True
+depth-deepout-junction-buildable   : PASS 第9层联接=True
+depth-probe-build                  : PASS 编译成功
+depth-probe-run                    : PASS 探针退出码=1 未安装任何文件
+depth-junction-level7-refused      : PASS 第7层联接 判定=1（1=不安全）
+depth-junction-level8-refused      : PASS 第8层联接 判定=1
+depth-junction-level9-refused      : PASS 第9层联接 判定=1
+depth-plain-chain7-accepted        : PASS 7 层普通目录（最里层为空）判定=0
+depth-plain-chain8-refused         : PASS 8 层普通目录（超出可扫描深度）判定=1
+depth-plain-chain9-refused         : PASS 9 层普通目录判定=1（深度到底还见子目录 → 拒绝）
+depth-plain-chain10-refused        : PASS 10 层普通目录判定=1
+depth-shallow-accepted             : PASS 浅层目录判定=0
+depth-empty-accepted               : PASS 空目录判定=0
+depth-validate-chain7-accepted     : PASS 得到=C:\Users\38251\AppData\Local\Temp\tc_iss_probe__rlwo0pao\tc_chain7 期望=C:\Users\38251\AppData\Local\Temp\tc_iss_probe__rlwo0pao\tc_chain7
+depth-validate-shallow-accepted    : PASS 得到=C:\Users\38251\AppData\Local\Temp\tc_iss_probe__rlwo0pao\tc_shallow 期望=C:\Users\38251\AppData\Local\Temp\tc_iss_probe__rlwo0pao\tc_shallow
+depth-validate-chain9-refused      : PASS 得到='' 原因=目标目录内部存在目录联接/符号链接，或无法枚举，拒绝删除：C:\Users\38251\AppData\Local\Temp\tc_iss_probe__rlwo0pao\tc_chain9
+depth-validate-deepout-refused     : PASS 得到='' 原因=目标目录内部存在目录联接/符号链接，或无法枚举，拒绝删除：C:\Users\38251\AppData\Local\Temp\tc_iss_probe__rlwo0pao\tc_deepout
+depth-outside-file-intact          : PASS keep.txt 内容未变=True
+depth-target-dir-intact            : PASS tc_deepout 仍在=True
+depth-outside-dir-intact           : PASS 外部目录仍在=True
+
+共 58 条，失败 0 条
+RESULT: ALL EXPECTED
+CLEANUP-OK 2 dirs
+CLEANUP-OK 2 dirs
+exit=0
+
+=== [5] 24h 真实数据回放（只读） ===
+== 磁盘分日桶 ==
+  2026-12-14 keys=35156 hourly_sum=35156 backspace=0 active=6891s
+  2026-12-15 keys=396112 hourly_sum=396112 backspace=0 active=77550s
+
+== 旧判据 ==
+  total=store.day()["keys"] = 396112（当天桶）
+  ok_count = (sent==saved==total) = False
+
+== 新判据 ==
+  disk_total(所有日桶之和) = 431268
+  ok_count = True / reason = OK
+  detail = 发出 431268 = 落盘累计 431268 = 磁盘合计 431268；其中 2026-12-15 那天桶 396112，跨日归属容差 ≤ 26 个键
+
+== 内存（真实 observer 采样 288 点）==
+  head=11.256 tail=13.031 delta=+1.775 slope=0.0922 MB/h growth24=2.213
+  ok_mem=False
+  detail=首段 11.26 MB / 末段 13.03 MB / 差 +1.78 MB；回归 0.0922 MB/h（折合 24h +2.21 MB）；预算 1.5 MB/24h；异常样本 0 个

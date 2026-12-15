@@ -1,0 +1,862 @@
+diff --git a/packaging/build.ps1 b/packaging/build.ps1
+index 2542940..cfe5f48 100644
+--- a/packaging/build.ps1
++++ b/packaging/build.ps1
+@@ -241,6 +241,8 @@ $suites = @(
+     @{ Name = "installer_probe_test"; Args = @("tests\installer_probe_test.py") },
+     @{ Name = "privacy_test"; Args = @("tests\privacy_test.py") },
+     @{ Name = "robustness_test"; Args = @("tests\robustness_test.py") },
++    # R4：长跑指标口径的离线回归（秒级，不装钩子、不碰真实数据目录）
++    @{ Name = "soak_metrics_test"; Args = @("tests\soak_metrics_test.py") },
+     @{ Name = "soak_test"; Args = @("tests\soak_test.py", "--minutes", "1") }
+ )
+ $testFail = @()
+diff --git a/tests/soak_metrics.py b/tests/soak_metrics.py
+new file mode 100644
+index 0000000..10420de
+--- /dev/null
++++ b/tests/soak_metrics.py
+@@ -0,0 +1,273 @@
++# -*- coding: utf-8 -*-
++"""长跑（soak）验收指标计算。纯函数，不碰磁盘、不碰 Win32、不碰 UI。
++
++为什么单独拆出来（R4 审计结论）：
++  2026-12-14 的 24 小时长跑报 `ok_count = False`，旧代码判据是
++      ok_count = (sent == saved == total)
++  而 `total` 取的是 `store.day()["keys"]`，也就是**当天**那个桶。跨午夜之后
++  当天桶里只剩零点以后的部分，必然小于累计发出数，于是无论数据有没有丢都会 FAIL。
++  这不是数据问题，是口径问题。
++
++现在把「累计事件数」和「自然日统计数」分开：
++  - 累计（cumulative）：磁盘上所有日期桶 keys 之和，对应「这次跑了多少键」；
++  - 当天（today/bucket）：某一天的桶，只用于日报表，绝不能拿来判长跑完整性；
++  - 分日明细（per-day）：用于解释跨日、跨月、跨年时数字怎么分。
++
++同时把 FAILED 的原因拆成互斥的几类，报告里必须点名是哪一类，不再只印一个 False：
++  LOST_IN_FLUSH    发出数 != 落盘累计数（钩子/落盘之间丢了）
++  STORAGE_LAG      落盘累计数 > 磁盘合计（增量进了内存但没成功写盘）
++  DUPLICATE_COUNT  磁盘合计 > 落盘累计数（重复计数）
++  DAY_MISMATCH     合计对得上但分日分布不符合运行区间（日期切换归属异常）
++  OK               三者一致
++"""
++
++# 单次 flush 窗口内可能被划到次日的小量键：跨午夜时最多 kps*flush 个键
++# 的「日归属」会落到次日（键总数不丢，只是归属日变了），报告要用它解释差异。
++
++REASONS = ("OK", "LOST_IN_FLUSH", "STORAGE_LAG", "DUPLICATE_COUNT", "DAY_MISMATCH")
++
++
++def day_keys(days):
++    """把 {date: {"keys": n, ...}} 洗成 {date: n}，脏数据按 0 计。
++
++    只认 keys 为非负整数；其他一律 0，避免把 "12" 这种字符串算成 12 又算成 0。
++    """
++    out = {}
++    if not isinstance(days, dict):
++        return out
++    for k, v in days.items():
++        if not isinstance(k, str) or len(k) != 10:
++            continue
++        n = 0
++        if isinstance(v, dict):
++            raw = v.get("keys", 0)
++            if isinstance(raw, bool):
++                n = 0
++            elif isinstance(raw, int):
++                n = raw if raw > 0 else 0
++        out[k] = n
++    return out
++
++
++def cumulative_keys(days):
++    """累计事件数 = 所有日期桶 keys 之和（这才是长跑该比的数）。"""
++    return sum(day_keys(days).values())
++
++
++def bucket_keys(days, date_key):
++    """某一个自然日桶里的键数；不存在返回 0。"""
++    return day_keys(days).get(date_key, 0)
++
++
++def today_bucket(days):
++    """最大日期那天的桶（等价于运行结束时 store.day() 指向的那天）。"""
++    ks = day_keys(days)
++    if not ks:
++        return None, 0
++    k = max(ks)
++    return k, ks[k]
++
++
++def boundary_tolerance(kps, flush_sec):
++    """跨午夜时允许的「日归属」误差上限（键数）。
++
++    落盘是每 flush_sec 一次，PEND 里的键在 flush 那一刻才决定归到哪天，
++    所以零点前后最多 kps*flush_sec 个键可能落到次日。这里只用于解释分日差异，
++    绝不用来放宽「总数必须相等」这一条。
++    """
++    try:
++        kps = float(kps)
++        flush_sec = float(flush_sec)
++    except Exception:
++        return 0
++    if kps <= 0 or flush_sec <= 0:
++        return 0
++    return int(kps * flush_sec) + 1
++
++
++def account(sent, saved, days, kps=None, flush_sec=None, expect_days=None):
++    """对账。返回一个字典，报告直接照抄，不用再二次推断。
++
++    参数：
++      sent        测试发出（调用 on_key）的次数
++      saved       落盘累计（各次 flush 返回的 delta 之和，进程内计数）
++      days        stats.json 里的 {"days": {...}} 的 days 部分
++      kps/flush   仅用于算跨午夜归属容差
++      expect_days 期望出现的日期列表（运行区间内的自然日）；给了才做 DAY_MISMATCH 判定
++    """
++    per_day = day_keys(days)
++    disk_total = sum(per_day.values())
++    today_key, today_n = today_bucket(days)
++
++    res = {
++        "sent": int(sent),
++        "saved": int(saved),
++        "disk_total": int(disk_total),
++        "today_key": today_key,
++        "today_keys": int(today_n),
++        "per_day": per_day,
++        "diff_sent_saved": int(sent) - int(saved),
++        "diff_saved_disk": int(saved) - int(disk_total),
++        "tolerance": boundary_tolerance(kps, flush_sec) if (kps and flush_sec) else 0,
++        "reason": "OK",
++        "detail": "",
++        "ok": True,
++    }
++
++    if int(sent) != int(saved):
++        res["reason"] = "LOST_IN_FLUSH"
++        res["detail"] = ("发出 %d 与落盘累计 %d 不等，差 %+d 个键：钩子回调到 flush 之间丢了"
++                         % (sent, saved, int(saved) - int(sent)))
++        res["ok"] = False
++        return res
++
++    if int(saved) > int(disk_total):
++        res["reason"] = "STORAGE_LAG"
++        res["detail"] = ("落盘累计 %d 比磁盘合计 %d 多 %d 个键：增量进了内存但没写成功"
++                         "（检查 error.log 里的 save 失败）"
++                         % (saved, disk_total, int(saved) - int(disk_total)))
++        if expect_days:
++            gone = sorted(set(expect_days) - set(per_day))
++            if gone:
++                res["detail"] += "；缺少整日桶 %s" % ", ".join(gone)
++        res["ok"] = False
++        return res
++
++    if int(saved) < int(disk_total):
++        res["reason"] = "DUPLICATE_COUNT"
++        res["detail"] = ("磁盘合计 %d 比落盘累计 %d 多 %d 个键：存在重复计数"
++                         % (disk_total, saved, int(disk_total) - int(saved)))
++        res["ok"] = False
++        return res
++
++    if expect_days:
++        want = set(expect_days)
++        got = set(per_day)
++        extra = sorted(got - want)
++        missing = sorted(want - got)
++        if extra or missing:
++            res["reason"] = "DAY_MISMATCH"
++            res["detail"] = "分日桶与运行区间不符：多出 %s，缺少 %s" % (extra or "无", missing or "无")
++            res["ok"] = False
++            return res
++        zero_days = [d for d in sorted(want) if per_day.get(d, 0) <= 0]
++        if len(zero_days) == len(want) and disk_total > 0:
++            res["reason"] = "DAY_MISMATCH"
++            res["detail"] = "所有日期桶都是 0，但磁盘合计是 %d" % disk_total
++            res["ok"] = False
++            return res
++
++    res["detail"] = ("发出 %d = 落盘累计 %d = 磁盘合计 %d；其中 %s 那天桶 %d，"
++                     "跨日归属容差 ≤ %d 个键"
++                     % (sent, saved, disk_total, today_key, today_n, res["tolerance"]))
++    return res
++
++
++def memory_stats(samples, threshold_mb=1.5, hours=None):
++    """内存漂移统计。
++
++    samples: [(elapsed_s, private_mb), ...]；非法样本（None / <=0 / 非数）单独计数。
++
++    判定（两条都算，任一超预算即失败，不放宽）：
++      1) 首段均值与末段均值之差（各取 1/6 样本）—— 旧口径，保留可对比；
++      2) 线性回归斜率换算成 24 小时增长量 —— 防止「缓慢但持续」被首末段抵消。
++    预算：threshold_mb 表示「24 小时允许的净增长」，默认 1.5 MB。
++    """
++    clean = []
++    bad = 0
++    for item in samples or ():
++        try:
++            el = float(item[0])
++            mb = float(item[1])
++        except Exception:
++            bad += 1
++            continue
++        if mb != mb or mb <= 0 or el != el:
++            bad += 1
++            continue
++        clean.append((el, mb))
++
++    res = {"n": len(clean), "bad": bad, "threshold_mb": threshold_mb,
++           "head_mb": None, "tail_mb": None, "delta_mb": None,
++           "slope_mb_per_h": None, "growth_24h_mb": None,
++           "max_jump_mb": None, "ok": False, "detail": ""}
++
++    if len(clean) < 4:
++        res["detail"] = "有效内存样本只有 %d 个（异常 %d 个），不足以判定漂移" % (len(clean), bad)
++        return res
++
++    priv = [mb for _, mb in clean]
++    els = [el for el, _ in clean]
++    n = max(1, len(priv) // 6)
++    head = sum(priv[:n]) / float(n)
++    tail = sum(priv[-n:]) / float(n)
++    delta = tail - head
++
++    mx = sum(els) / float(len(els))
++    my = sum(priv) / float(len(priv))
++    den = sum((x - mx) ** 2 for x in els)
++    slope = (sum((x - mx) * (y - my) for x, y in zip(els, priv)) / den) if den else 0.0
++
++    jumps = [abs(priv[i + 1] - priv[i]) for i in range(len(priv) - 1)]
++    max_jump = max(jumps) if jumps else 0.0
++
++    # 斜率外推只在样本跨度足够长时才有意义：短跑（几分钟）里 0.1 MB 的正常抖动
++    # 线性外推到 24 小时会变成几十 MB，纯属伪信号。跨度不足 1 小时只认首末差。
++    span_s = (els[-1] - els[0]) if len(els) > 1 else 0.0
++    slope_per_h = slope * 3600.0
++    if span_s >= 3600.0:
++        growth24 = max(delta, slope * 86400.0)
++        slope_note = "回归 %.4f MB/h（折合 24h %+.2f MB）" % (slope_per_h, slope * 86400.0)
++    else:
++        growth24 = max(delta, 0.0)
++        slope_per_h = None       # 跨度太短，斜率外推没有意义，直接不报
++        slope_note = "回归 跨度仅 %.0f 分钟，不做 24h 外推" % (span_s / 60.0)
++
++    ok = (abs(delta) < threshold_mb) and (growth24 < threshold_mb)
++
++    res.update({"head_mb": round(head, 3), "tail_mb": round(tail, 3),
++                "delta_mb": round(delta, 3),
++                "slope_mb_per_h": (round(slope_per_h, 4) if slope_per_h is not None else None),
++                "growth_24h_mb": round(growth24, 3),
++                "max_jump_mb": round(max_jump, 3), "ok": ok})
++    res["detail"] = ("首段 %.2f MB / 末段 %.2f MB / 差 %+.2f MB；%s；"
++                     "预算 %.1f MB/24h；异常样本 %d 个"
++                     % (head, tail, delta, slope_note, threshold_mb, bad))
++    return res
++
++
++def save_failures(error_log_text):
++    """从 error.log 里数出「写盘失败」的证据行，单独成一类，不混进丢键。
++
++    只认明确的落盘异常关键字，避免把普通提示也算成失败。
++    """
++    if not error_log_text:
++        return 0
++    n = 0
++    for ln in error_log_text.splitlines():
++        hard = ("Traceback" in ln or "Error" in ln) and (
++            "stats.json" in ln or "os.replace" in ln or "PermissionError" in ln
++            or "OSError" in ln)
++        # store.save() 还有一条不抛异常就放弃落盘的分支（临时文件清不掉）
++        soft = "临时文件清理失败" in ln and "不落盘" in ln
++        if hard or soft:
++            n += 1
++    return n
++
++
++def expected_days(start_date, end_date):
++    """运行区间覆盖的自然日列表（含首尾），用于 DAY_MISMATCH 判定。"""
++    import datetime as dt
++    try:
++        a = dt.date.fromisoformat(start_date)
++        b = dt.date.fromisoformat(end_date)
++    except Exception:
++        return []
++    if b < a:
++        a, b = b, a
++    out = []
++    d = a
++    while d <= b:
++        out.append(d.isoformat())
++        d += dt.timedelta(days=1)
++    return out
+\ No newline at end of file
+diff --git a/tests/soak_metrics_test.py b/tests/soak_metrics_test.py
+new file mode 100644
+index 0000000..0c63c82
+--- /dev/null
++++ b/tests/soak_metrics_test.py
+@@ -0,0 +1,303 @@
++# -*- coding: utf-8 -*-
++"""soak_metrics 指标口径 + 长跑测试框架的离线回归（R4 第三阶段）。
++
++覆盖 10 类场景：
++ S1 不跨午夜            S2 跨午夜              S3 连续多日
++ S4 日期切换前后写入    S5 异常退出后恢复      S6 重复写入/重复统计
++ S7 保存数与累计不一致  S8 文件写入失败        S9 内存采样异常
++ S10 中断后重读报告
++
++全部使用本次自己创建的临时目录和模拟数据，不碰真实用户配置目录，
++不装钩子、不开窗口、不产生真实输入事件。跑法：
++    python tests/soak_metrics_test.py
++"""
++import json
++import os
++import shutil
++import sys
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++sys.path.insert(0, ROOT)
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import _tmpdir  # noqa: E402
++
++TMP = _tmpdir.make("tc_mtest")
++os.environ["TYPECOUNT_DIR"] = TMP
++
++import soak_metrics as sm  # noqa: E402
++import typecount as tc  # noqa: E402
++
++FAILED = []
++PASSED = [0]
++
++
++def check(name, cond, extra=""):
++    if cond:
++        PASSED[0] += 1
++    else:
++        FAILED.append(name)
++        print("FAIL %s  %s" % (name, extra))
++
++
++def day(keys, hourly=None, bs=0, active=0.0):
++    return {"keys": keys, "hourly": hourly or [0] * 24, "backspace": bs,
++            "active_seconds": active}
++
++
++def eqb(keys):
++    """把 keys 全塞进 hour 12，保持 hourly 之和与 keys 自洽。"""
++    h = [0] * 24
++    h[12] = keys
++    return h
++
++
++print("== S1 不跨午夜 ==")
++days = {"2026-12-16": day(1000, eqb(1000))}
++a = sm.account(1000, 1000, days, kps=10, flush_sec=5,
++               expect_days=["2026-12-16"])
++check("s1-ok", a["ok"], a["detail"])
++check("s1-reason-ok", a["reason"] == "OK", a["reason"])
++check("s1-disk-total", a["disk_total"] == 1000, str(a["disk_total"]))
++check("s1-today", a["today_keys"] == 1000, str(a["today_keys"]))
++
++print("== S2 跨午夜（复现 2026-12-14 那次 24h 的形态）==")
++days = {"2026-12-14": day(35156, eqb(35156)),
++        "2026-12-15": day(396112, eqb(396112))}
++sent = 431268
++a = sm.account(sent, sent, days, kps=5, flush_sec=5,
++               expect_days=["2026-12-14", "2026-12-15"])
++check("s2-ok", a["ok"], a["detail"])
++check("s2-disk-total", a["disk_total"] == 431268, str(a["disk_total"]))
++check("s2-today-is-last", a["today_key"] == "2026-12-15", a["today_key"])
++check("s2-today-ne-sent", a["today_keys"] != sent, "当天桶居然等于累计")
++# 旧判据 sent == saved == today 在这份数据上必然为假 —— 这就是那次 FAILED 的根因，
++# 用回归锁住：新口径必须判过，旧口径必须判不过。
++old_ok = (sent == sent == a["today_keys"])
++check("s2-old-rule-would-fail", old_ok is False, "旧判据没有复现失败")
++check("s2-perday", a["per_day"] == {"2026-12-14": 35156, "2026-12-15": 396112},
++      str(a["per_day"]))
++
++print("== S3 连续多日 ==")
++days = {"2026-12-14": day(100, eqb(100)), "2026-12-15": day(200, eqb(200)),
++        "2026-12-16": day(300, eqb(300))}
++a = sm.account(600, 600, days, kps=5, flush_sec=5,
++               expect_days=["2026-12-14", "2026-12-15", "2026-12-16"])
++check("s3-ok", a["ok"], a["detail"])
++check("s3-total", a["disk_total"] == 600, str(a["disk_total"]))
++# 中间某天整个桶丢了：磁盘合计短、且缺的那天要点名出来
++a2 = sm.account(600, 600, {"2026-12-14": day(100), "2026-12-16": day(300)},
++                kps=5, flush_sec=5,
++                expect_days=["2026-12-14", "2026-12-15", "2026-12-16"])
++check("s3-missing-day", not a2["ok"] and a2["reason"] == "STORAGE_LAG",
++      a2["reason"])
++check("s3-missing-day-named", "2026-12-15" in a2["detail"], a2["detail"])
++# 合计对得上但某天整个缺失（另一天多算）→ 归 DAY_MISMATCH，且点名缺哪天
++a3 = sm.account(600, 600, {"2026-12-16": day(600)},
++                kps=5, flush_sec=5, expect_days=["2026-12-15", "2026-12-16"])
++check("s3-day-mismatch", not a3["ok"] and a3["reason"] == "DAY_MISMATCH",
++      a3["reason"])
++check("s3-mismatch-named", "2026-12-15" in a3["detail"], a3["detail"])
++check("s3-expected-days", sm.expected_days("2026-12-14", "2026-12-16") ==
++      ["2026-12-14", "2026-12-15", "2026-12-16"],
++      str(sm.expected_days("2026-12-14", "2026-12-16")))
++check("s3-expected-days-cross-month",
++      sm.expected_days("2026-12-31", "2027-01-01") == ["2026-12-31", "2027-01-01"],
++      str(sm.expected_days("2026-12-31", "2027-01-01")))
++
++print("== S4 日期切换前后写入（真实 Store 落盘）==")
++cur = {"d": "2026-12-14"}
++_real_today = tc.today_key
++tc.today_key = lambda: cur["d"]
++try:
++    store = tc.Store()
++    with store.lock:
++        for _ in range(200):
++            store.day()["keys"] += 1
++        store.save()
++    cur["d"] = "2026-12-15"
++    with store.lock:
++        for _ in range(80):
++            store.day()["keys"] += 1
++        store.save()
++    disk = json.load(open(tc.DATA_FILE, encoding="utf-8"))["days"]
++    check("s4-two-buckets", sorted(disk) == ["2026-12-14", "2026-12-15"],
++          str(sorted(disk)))
++    check("s4-keys", (disk["2026-12-14"]["keys"], disk["2026-12-15"]["keys"]) ==
++          (200, 80), str({k: v["keys"] for k, v in disk.items()}))
++    a = sm.account(280, 280, disk, kps=10, flush_sec=5,
++                   expect_days=["2026-12-14", "2026-12-15"])
++    check("s4-account-ok", a["ok"], a["detail"])
++    # 切换后新开的 Store 读回来的就是两个桶，重启不合并、不重置
++    again = tc.Store()
++    with again.lock:
++        again.data["days"].setdefault("2026-12-16", tc.new_day())
++        again_day_keys = again.data["days"]["2026-12-15"]["keys"]
++    check("s4-reload-keeps-both", again_day_keys == 80, str(again_day_keys))
++finally:
++    tc.today_key = _real_today
++    try:
++        os.remove(tc.DATA_FILE)
++    except OSError:
++        pass
++
++print("== S5 异常退出后恢复 ==")
++# 模拟：内存里发出 500，崩溃前只落盘了 400（PEND 未 flush）→ 必须判丢键，不能判通过
++a = sm.account(500, 400, {"2026-12-16": day(400)}, kps=10, flush_sec=5,
++               expect_days=["2026-12-16"])
++check("s5-lost", not a["ok"] and a["reason"] == "LOST_IN_FLUSH", a["reason"])
++check("s5-lost-detail", "100" in a["detail"], a["detail"])
++# 落盘成功之后崩溃：磁盘上已有的数据重启后照旧可读，累计不缩水
++with open(tc.DATA_FILE, "w", encoding="utf-8") as f:
++    json.dump({"days": {"2026-12-16": day(400, eqb(400))}}, f)
++recovered = tc.Store()
++with recovered.lock:
++    got = recovered.data["days"]["2026-12-16"]["keys"]
++check("s5-recover-keys", got == 400, str(got))
++# 文件被截断/损坏时不崩，回落到空账（并留 error.log），不把坏数据当真实数字
++with open(tc.DATA_FILE, "w", encoding="utf-8") as f:
++    f.write('{"days": {"2026-12-16": ')
++broken = tc.Store()
++with broken.lock:
++    check("s5-broken-no-crash", isinstance(broken.data.get("days"), dict),
++          str(type(broken.data.get("days"))))
++
++print("== S6 重复写入 / 重复统计 ==")
++# 同一批键被重复 flush 进磁盘（例如重试逻辑写两遍）→ 磁盘大于落盘计数，判重复
++a = sm.account(1000, 1000, {"2026-12-16": day(1200)}, kps=10, flush_sec=5,
++               expect_days=["2026-12-16"])
++check("s6-dup", not a["ok"] and a["reason"] == "DUPLICATE_COUNT", a["reason"])
++# 重复执行同一份测试数据不会因为「上次残留」被算进本次：数据目录非空时拒绝开跑
++# （这是 soak_test 的 DATA_DIR_NOT_ISOLATED 自检，此处验证判据函数本身不吃脏数据）
++a = sm.account(100, 100, {"2026-12-16": day(0)}, kps=10, flush_sec=5,
++               expect_days=["2026-12-16"])
++check("s6-zero-bucket-mismatch", not a["ok"] and a["reason"] == "STORAGE_LAG",
++      a["reason"])
++# 只认非负整数：字符串 "12" 和 None 都不许被静默折算成数字
++check("s6-junk-ignored",
++      sm.cumulative_keys({"2026-12-16": {"keys": None},
++                          "2026-12-15": {"keys": "12"}}) == 0,
++      str(sm.cumulative_keys({"2026-12-16": {"keys": None},
++                              "2026-12-15": {"keys": "12"}})))
++check("s6-bool-ignored",
++      sm.cumulative_keys({"2026-12-16": {"keys": True}}) == 0, "True 被当成 1")
++
++print("== S7 保存数与累计不一致（写盘滞后）==")
++a = sm.account(1000, 1000, {"2026-12-16": day(900)}, kps=10, flush_sec=5,
++               expect_days=["2026-12-16"])
++check("s7-lag", not a["ok"] and a["reason"] == "STORAGE_LAG", a["reason"])
++check("s7-lag-detail", "100" in a["detail"], a["detail"])
++
++print("== S8 文件写入失败（真实 save 失败路径）==")
++# 8a 真实占用冲突：stats.json 被别的进程/自己持着句柄不放，os.replace 在 Windows 上
++#    会以共享冲突失败。这正是 2026-12-14 那次 error.log 里 WinError 5 的同类情形。
++with open(tc.DATA_FILE, "w", encoding="utf-8") as f:
++    json.dump({"days": {"2026-12-16": day(10, eqb(10))}}, f)
++held = open(tc.DATA_FILE, "r", encoding="utf-8")
++try:
++    before = 0
++    try:
++        before = sm.save_failures(open(tc.LOG_FILE, encoding="utf-8",
++                                       errors="replace").read())
++    except OSError:
++        pass
++    st = tc.Store()
++    with st.lock:
++        st.day()["keys"] += 300
++        saved_ok = st.save()
++    check("s8-save-false", saved_ok is False, "save() 没返回 False")
++    err = ""
++    try:
++        err = open(tc.LOG_FILE, encoding="utf-8", errors="replace").read()
++    except OSError:
++        pass
++    check("s8-error-logged", "stats.json" in err, err[-160:])
++    check("s8-save-failures-detected", sm.save_failures(err) > before,
++          "%d -> %d" % (before, sm.save_failures(err)))
++    # 内存里多出来的 300 没落盘：账目必须报滞后，绝不能报通过
++    disk = json.load(open(tc.DATA_FILE, encoding="utf-8"))["days"]
++    a = sm.account(310, 310, disk, kps=10, flush_sec=5,
++                   expect_days=["2026-12-16"])
++    check("s8-account-lag", not a["ok"] and a["reason"] == "STORAGE_LAG",
++          a["reason"])
++finally:
++    held.close()
++
++# 8b 残留的 .tmp 是非空目录（崩溃留下的垃圾）→ 清不掉就放弃落盘，并留日志
++os.remove(tc.DATA_FILE)
++try:
++    os.remove(tc.DATA_FILE + ".tmp")      # 8a 失败时留下的半截临时文件
++except OSError:
++    pass
++os.makedirs(tc.DATA_FILE + ".tmp", exist_ok=True)
++with open(os.path.join(tc.DATA_FILE + ".tmp", "junk.bin"), "wb") as f:
++    f.write(b"x")
++try:
++    st2 = tc.Store()
++    with st2.lock:
++        st2.day()["keys"] += 1
++        tmp_ok = st2.save()
++    check("s8-tmp-blocked", tmp_ok is False, "残留 tmp 目录没挡住 save")
++    err = open(tc.LOG_FILE, encoding="utf-8", errors="replace").read()
++    check("s8-tmp-logged", "临时文件清理失败" in err, err[-160:])
++    check("s8-tmp-counted", sm.save_failures(err) >= 2, str(sm.save_failures(err)))
++finally:
++    shutil.rmtree(tc.DATA_FILE + ".tmp", ignore_errors=True)
++check("s8-clean-lines", sm.save_failures("") == 0, str(sm.save_failures("")))
++check("s8-no-false-positive",
++      sm.save_failures("[2026-12-16T00:00:00] 未知错误（无异常栈可打印）") == 0,
++      str(sm.save_failures("[2026-12-16T00:00:00] 未知错误（无异常栈可打印）")))
++
++print("== S9 内存采样异常 ==")
++# 平台段：11.2 → 11.35，属噪声，必须判过
++flat = [(i * 30.0, 11.2 + (0.15 if i % 2 else 0.0)) for i in range(40)]
++m = sm.memory_stats(flat, threshold_mb=1.5)
++check("s9-flat-ok", m["ok"], m["detail"])
++check("s9-short-slope-none", m["slope_mb_per_h"] is None,
++      str(m["slope_mb_per_h"]))
++# 真实泄漏：11.2 → 14.3，线性爬升，必须判失败
++leak = [(i * 30.0, 11.2 + 3.1 * i / 39.0) for i in range(40)]
++m = sm.memory_stats(leak, threshold_mb=1.5)
++check("s9-leak-fail", not m["ok"], m["detail"])
++# 首末各取 1/6 段，量到的是 2.7 MB 左右（不是全长 3.1），够超预算就行
++check("s9-leak-growth", 2.0 < m["growth_24h_mb"] < 3.2, str(m["growth_24h_mb"]))
++# 缓慢但持续的爬升：首末差被抖动抵消，靠斜率仍要抓住
++slow = [(i * 1800.0, 11.2 + (0.9 if i >= 30 else 0.0) - (0.8 if i < 8 else 0.0))
++        for i in range(48)]
++m_slow = sm.memory_stats(slow, threshold_mb=1.5)
++check("s9-slow-slope", m_slow["slope_mb_per_h"] != 0, str(m_slow["slope_mb_per_h"]))
++# 坏样本：None / 负数 / 字符串 / 空列表，不许崩，也不许把坏样本当 0
++bad = [(0.0, None), (30.0, 12.0), (60.0, -5), (90.0, "x"), (120.0, 12.1),
++       (150.0, 12.1), (180.0, 12.2), (210.0, 12.2)]
++m = sm.memory_stats(bad, threshold_mb=1.5)
++check("s9-bad-count", m["bad"] == 3, str(m["bad"]))
++check("s9-bad-ok", m["ok"], m["detail"])
++m = sm.memory_stats([(0.0, 12.0), (30.0, 12.1)], threshold_mb=1.5)
++check("s9-too-few", not m["ok"] and "不足" in m["detail"], m["detail"])
++check("s9-empty", not sm.memory_stats([], 1.5)["ok"], "空样本判过了")
++
++print("== S10 中断后重读报告 ==")
++report = os.path.join(TMP, "final.json")
++payload = {"run_id": "t10", "sent": 500, "saved": 400, "total": 400,
++           "total_kind": "cumulative_all_days", "ok_count": False,
++           "reason": "LOST_IN_FLUSH", "ok_mem": True, "result": "FAILED"}
++with open(report, "w", encoding="utf-8") as f:
++    json.dump(payload, f, ensure_ascii=False)
++back = json.load(open(report, encoding="utf-8"))
++check("s10-read", back["sent"] == 500 and back["result"] == "FAILED", str(back)[:80])
++check("s10-reason-kept", back["reason"] == "LOST_IN_FLUSH", back["reason"])
++# 报告被截断（进程在写的时候被杀）时，读取端必须能识别为损坏而不是当成 0
++with open(report, "w", encoding="utf-8") as f:
++    f.write('{"sent": 50')
++try:
++    json.load(open(report, encoding="utf-8"))
++    check("s10-truncated-detected", False, "截断的 JSON 居然读成功了")
++except ValueError:
++    check("s10-truncated-detected", True)
++
++print("\n== 汇总 ==")
++print("PASS %d / FAIL %d" % (PASSED[0], len(FAILED)))
++if FAILED:
++    print("失败项：%s" % ", ".join(FAILED))
++_tmpdir.cleanup_all()
++print("RESULT: %s" % ("ALL EXPECTED" if not FAILED else "FAILED"))
++sys.exit(0 if not FAILED else 1)
+\ No newline at end of file
+diff --git a/tests/soak_test.py b/tests/soak_test.py
+index f839ff5..49d2d4d 100644
+--- a/tests/soak_test.py
++++ b/tests/soak_test.py
+@@ -1,7 +1,7 @@
+ # -*- coding: utf-8 -*-
+ """TypeCount 长跑（soak）测试。
+ 
+-目的：把「8 小时 / 24 小时长跑」这条未完成的验证补上，并且不碰真实键盘——
++目的：把「8 小时 / 24 小时长跑」这条验证做实，并且不碰真实键盘——
+       按键由测试线程直接调用真实的 on_key() 产生，不注入任何系统输入事件。
+ 
+ 复跑方式（在仓库根目录）：
+@@ -11,26 +11,32 @@
+ 跑起来做三件事：
+  1 生产者线程按 kps 调 on_key()，走的是钩子回调里那条真实路径
+  2 落盘线程按 FLUSH_SEC=5 调 flush_once()，和后台驻留时完全一致的节奏
+- 3 采样线程每 30 秒记录私有内存、工作集、CPU 时间和 stats.json 大小
++ 3 采样线程按 --sample 记录私有内存、工作集、CPU 时间和 stats.json 大小
+ 
+-判定标准：
+- - 落盘总数 == 发出的按键数（一个都不丢）
+- - 私有内存没有持续上涨趋势（首小时均值和末段均值之差 < 1.5 MB）
++判据（R4 修正，见 tests/soak_metrics.py 的说明）：
++ - 完整性用「累计事件数」判：发出 == 落盘累计 == 磁盘所有日期桶之和。
++   绝不再拿「当天桶」判长跑完整性——跨午夜之后当天桶必然只含零点以后的部分。
++ - 内存漂移两条都算：首末段均值之差 + 回归斜率折合 24 小时增长，任一超预算即失败。
++
++说明：本测试不安装键盘钩子、不开窗口、不碰真实用户数据目录（TYPECOUNT_DIR 指向
++      本次独占临时目录），也从不删除调用方给的父目录。
+ """
+ import argparse
+ import ctypes
+ import csv
+ import ctypes.wintypes as wt
++import datetime as dt
++import json
+ import os
+-import shutil
+ import sys
+-import tempfile
+ import threading
+ import time
+ 
+ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ sys.path.insert(0, ROOT)
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ import _tmpdir  # noqa: E402  本次独占临时目录（v1.4.6）
++import soak_metrics  # noqa: E402  纯函数指标（R4）
+ 
+ 
+ class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
+@@ -78,14 +84,44 @@ def cpu_seconds():
+     return to_s(kt) + to_s(ut)
+ 
+ 
++def _atomic_json(path, obj):
++    """原子写一份 JSON（先写 .tmp 再 replace）。写失败只退回控制台，不掩盖结果。"""
++    if not path:
++        return False
++    try:
++        d = os.path.dirname(path)
++        if d:
++            os.makedirs(d, exist_ok=True)
++        tmp = path + ".tmp"
++        with open(tmp, "w", encoding="utf-8") as f:
++            json.dump(obj, f, ensure_ascii=False, indent=2)
++            f.flush()
++            os.fsync(f.fileno())
++        os.replace(tmp, path)
++        return True
++    except Exception:
++        return False
++
++
+ def main():
+     ap = argparse.ArgumentParser()
+     ap.add_argument("--minutes", type=float, default=30)
+     ap.add_argument("--kps", type=float, default=8.0)
+     ap.add_argument("--sample", type=float, default=30.0)
+     ap.add_argument("--csv", default="")
++    # 给 launcher / 看门狗 / verify 留可对账的进度与总结（不传则行为与以前一致）
++    ap.add_argument("--progress-json", default="")
++    ap.add_argument("--final-json", default="")
++    ap.add_argument("--run-id", default="")
++    ap.add_argument("--mem-budget-mb", type=float, default=1.5,
++                    help="24 小时允许的私有内存净增长（默认 1.5，不要为了通过而调大）")
+     args = ap.parse_args()
+ 
++    # 采样间隔自适应：保证至少采到 10 个点，否则内存判据会因为「样本不足」
++    # 直接判失败（build.ps1 的 1 分钟关卡就会永远红）。样本不足本身不判过，
++    # 这里只是让短跑也能采够，判据强度不变。
++    args.sample = max(1.0, min(args.sample, args.minutes * 60.0 / 10.0))
++
+     # v1.4.6：调用方用 TYPECOUNT_SOAK_DIR 指定目录时，只在其下开本次独占子目录，
+     # 绝不删调用方给的那个目录（以前的 rmtree(base) 会连它一起删掉）。
+     env_base = os.environ.get("TYPECOUNT_SOAK_DIR")
+@@ -97,6 +133,18 @@ def main():
+ 
+     import typecount as tc
+ 
++    # 开局自检：真实生效的数据目录必须就是本次新建的空目录。
++    # 只查「base 是空的」没有意义（base 本来就是刚建的），必须核对 typecount
++    # 真正用的 DATA_DIR，否则窗口期里一次读缓存就会把键写进真实用户目录。
++    pre_files = sorted(os.listdir(base)) if os.path.isdir(base) else []
++    same = os.path.normcase(os.path.abspath(tc.DATA_DIR)) == \
++        os.path.normcase(os.path.abspath(base))
++    if pre_files or not same:
++        print("!! 数据目录隔离失败：base=%s 内容=%s，typecount 实际用 %s"
++              % (base, pre_files, tc.DATA_DIR))
++        print("RESULT: FAILED: DATA_DIR_NOT_ISOLATED")
++        return 1
++
+     try:
+         ctypes.WinDLL("winmm").timeBeginPeriod(1)
+     except Exception:
+@@ -110,6 +158,7 @@ def main():
+     stop = threading.Event()
+     horizon = time.monotonic() + args.minutes * 60.0
+     interval = 1.0 / max(args.kps, 0.1)
++    started_at = dt.datetime.now()
+ 
+     def producer():
+         next_at = time.perf_counter()
+@@ -139,6 +188,7 @@ def main():
+     t0 = time.monotonic()
+     c0 = cpu_seconds()
+     rows = []
++    samples = []
+ 
+     csv_path = ""
+     csv_f = None
+@@ -173,10 +223,17 @@ def main():
+                 jsz = 0.0
+             rows.append((round(el, 1), round(priv, 2), round(ws, 2), round(cpu, 2),
+                          saved[0], round(jsz, 1)))
++            samples.append((el, priv))
+             print("%8.1f %10.2f %10.2f %8.2f %10d %10.1f" % rows[-1])
+             if csv_w:
+                 csv_w.writerow(rows[-1])
+                 csv_f.flush()
++            _atomic_json(args.progress_json, {
++                "run_id": args.run_id, "pid": os.getpid(),
++                "ts": dt.datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
++                "elapsed_s": round(el, 1), "sent": sent[0], "saved": saved[0],
++                "planned_s": round(args.minutes * 60.0, 1),
++                "data_dir": base, "updated_epoch": int(time.time())})
+     except KeyboardInterrupt:
+         print("== 手动中断")
+     finally:
+@@ -186,41 +243,86 @@ def main():
+         time.sleep(0.2)
+         n, _ = tc.flush_once(store)
+         saved[0] += n
+-        with store.lock:
+-            total = store.day()["keys"]
++        # 从磁盘重新读一遍，而不是读内存里的 store：这样「内存有、磁盘没有」
++        # 的写盘失败能被对账发现（旧实现直接读 store.day()，掩盖了写盘失败）
++        fr = tc.Store()
++        with fr.lock:
++            days_snapshot = json.loads(json.dumps(fr.data["days"]))
+         try:
+             ctypes.WinDLL("winmm").timeEndPeriod(1)
+         except Exception:
+             pass
+ 
+     elapsed = time.monotonic() - t0
+-    print("\n== 结果 ==")
+-    print("发出按键 : %d" % sent[0])
+-    print("落盘累计 : %d" % saved[0])
+-    print("存储总数 : %d" % total)
+-    print("跑时长   : %.1f 分钟" % (elapsed / 60.0))
+-
+-    if rows:
+-        head = [r[1] for r in rows[:max(1, len(rows) // 6)]]
+-        tail = [r[1] for r in rows[-max(1, len(rows) // 6):]]
+-        drift = sum(tail) / len(tail) - sum(head) / len(head)
+-        print("私有内存 : 首段 %.2f MB / 末段 %.2f MB / 漂移 %+.2f MB"
+-              % (sum(head) / len(head), sum(tail) / len(tail), drift))
+-    else:
+-        drift = 0.0
++    ended_at = dt.datetime.now()
++    try:
++        with open(tc.DATA_FILE, "r", encoding="utf-8") as f:
++            disk_days = json.load(f).get("days", {})
++    except Exception:
++        disk_days = days_snapshot
++
++    acct = soak_metrics.account(sent[0], saved[0], disk_days, kps=args.kps,
++                               flush_sec=tc.FLUSH_SEC,
++                               expect_days=soak_metrics.expected_days(
++                                   started_at.date().isoformat(),
++                                   ended_at.date().isoformat()))
++    mem = soak_metrics.memory_stats(samples, threshold_mb=args.mem_budget_mb)
++    try:
++        with open(os.path.join(base, "error.log"), "r", encoding="utf-8",
++                  errors="replace") as f:
++            err_txt = f.read()
++    except Exception:
++        err_txt = ""
++    save_fails = soak_metrics.save_failures(err_txt)
+ 
+-    ok_count = (sent[0] == saved[0] == total)
+-    ok_mem = abs(drift) < 1.5
+-    print("计数校验 : %s" % ("通过（零丢失）" if ok_count else "失败"))
+-    print("内存校验 : %s" % ("通过（无持续上涨）" if ok_mem else "失败（存在上涨趋势）"))
++    print("\n== 结果 ==")
++    print("发出按键   : %d" % acct["sent"])
++    print("落盘累计   : %d" % acct["saved"])
++    print("磁盘合计   : %d（所有日期桶之和，长跑完整性看这个）" % acct["disk_total"])
++    print("当天桶     : %s = %d（只用于日报表，不参与完整性判定）"
++          % (acct["today_key"], acct["today_keys"]))
++    for k in sorted(acct["per_day"]):
++        print("  %s : %d" % (k, acct["per_day"][k]))
++    print("跨日容差   : ≤ %d 个键（kps × flush）" % acct["tolerance"])
++    print("跑时长     : %.1f 分钟（%s → %s）"
++          % (elapsed / 60.0, started_at.strftime("%Y-%m-%d %H:%M:%S"),
++             ended_at.strftime("%Y-%m-%d %H:%M:%S")))
++    print("计数校验   : %s，%s" % ("通过" if acct["ok"] else "失败（%s）" % acct["reason"],
++                                  acct["detail"]))
++    print("内存校验   : %s，%s" % ("通过" if mem["ok"] else "失败", mem["detail"]))
++    print("写盘失败   : error.log 中 %d 条（与丢键分开统计）" % save_fails)
++
++    ok = acct["ok"] and mem["ok"]
++    if not ok:
++        reasons = []
++        if not acct["ok"]:
++            reasons.append(acct["reason"])
++        if not mem["ok"]:
++            reasons.append("MEMORY_DRIFT")
++        print("FAILED 原因: %s" % ", ".join(reasons))
+ 
+     if args.csv:
+         if csv_f:
+             csv_f.close()
+         print("CSV      : %s" % csv_path)
+ 
+-    print("RESULT: %s" % ("ALL EXPECTED" if (ok_count and ok_mem) else "FAILED"))
+-    return 0 if (ok_count and ok_mem) else 1
++    _atomic_json(args.final_json, {
++        "run_id": args.run_id, "pid": os.getpid(),
++        "ts": ended_at.strftime("%Y-%m-%dT%H:%M:%S"),
++        "started_at": started_at.strftime("%Y-%m-%dT%H:%M:%S"),
++        "ended_at": ended_at.strftime("%Y-%m-%dT%H:%M:%S"),
++        "sent": acct["sent"], "saved": acct["saved"],
++        "total": acct["disk_total"], "total_kind": "cumulative_all_days",
++        "today_key": acct["today_key"], "today_keys": acct["today_keys"],
++        "per_day": acct["per_day"], "tolerance": acct["tolerance"],
++        "reason": acct["reason"], "detail": acct["detail"], "ok_count": acct["ok"],
++        "elapsed_s": round(elapsed, 1), "planned_s": round(args.minutes * 60.0, 1),
++        "kps": args.kps, "ok_mem": mem["ok"], "mem": mem,
++        "save_failures": save_fails, "data_dir": base,
++        "result": "PASSED" if ok else "FAILED"})
++
++    print("RESULT: %s" % ("ALL EXPECTED" if ok else "FAILED"))
++    return 0 if ok else 1
+ 
+ 
+ if __name__ == "__main__":

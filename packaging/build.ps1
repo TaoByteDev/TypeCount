@@ -241,6 +241,8 @@ $suites = @(
     @{ Name = "installer_probe_test"; Args = @("tests\installer_probe_test.py") },
     @{ Name = "privacy_test"; Args = @("tests\privacy_test.py") },
     @{ Name = "robustness_test"; Args = @("tests\robustness_test.py") },
+    # R4：长跑指标口径的离线回归（秒级，不装钩子、不碰真实数据目录）
+    @{ Name = "soak_metrics_test"; Args = @("tests\soak_metrics_test.py") },
     @{ Name = "soak_test"; Args = @("tests\soak_test.py", "--minutes", "1") }
 )
 $testFail = @()
