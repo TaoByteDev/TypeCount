@@ -19,6 +19,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -646,20 +647,20 @@ def case_tmpdir_safety():
     # 清理失败要明确报出来，且不扩大范围
     # 注意：这里不能真让 cleanup_all 删目录（BASE 和 .bak 还在用），
     # 所以用一个"只对 victim 报错、其它假装成功"的假 rmtree。
-    real_rmtree = shutil.rmtree
+    real_remove = _tmpdir._remove_tree
     victim = _tmpdir.make("tc_r2_fail")
 
-    def angry(path, *a, **k):
+    def angry(path):
         if os.path.abspath(path) == os.path.abspath(victim):
             raise OSError("模拟占用")
         return None                            # 假装删掉，别真的动 BASE
 
-    shutil.rmtree = angry
+    _tmpdir._remove_tree = angry
     try:
         ok = _tmpdir.cleanup_all()
     finally:
-        shutil.rmtree = real_rmtree
-        real_rmtree(victim, ignore_errors=True)
+        _tmpdir._remove_tree = real_remove
+        _tmpdir.drop(victim)
     check("tmpdir-cleanup-reports-failure", ok is False, str(ok))
 
     # 静态检查（AST，不看字符串字面量）：不许 rmtree 一个 gettempdir 拼出来的固定路径
@@ -872,6 +873,112 @@ def case_tmpdir_hygiene():
     check("tmpdir-drop-does-not-touch-others", os.path.exists(victim_file))
 
 
+# ================================================================ 10. 目录归属边界
+def _make_junction(link, target):
+    """Windows 目录联接。没有权限/工具就返回 False，由调用方 SKIP。"""
+    ps = shutil.which("powershell") or shutil.which("pwsh")
+    if not ps:
+        return False
+    cmd = ("New-Item -ItemType Junction -Path '%s' -Target '%s' | Out-Null"
+           % (link, target))
+    try:
+        r = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-Command", cmd],
+                           capture_output=True, text=True, timeout=60)
+    except Exception:
+        return False
+    return r.returncode == 0 and os.path.exists(link)
+
+
+def _junction_block(prefix, forced_fail=False):
+    """建一个指到外部目录的联接，验证拒绝语义。
+
+    forced_fail=True 用来证明"环境不支持链接时只 SKIP、不算 PASS"。
+    """
+    ext = tempfile.mkdtemp(prefix="tc_r2_ext_")      # 故意不登记，模拟“外部目录”
+    marker = os.path.join(ext, "marker.txt")
+    with open(marker, "w", encoding="utf-8") as f:
+        f.write("外部目录的数据，不许被删")
+
+    holder = _tmpdir.make("tc_r2_link")
+    link = os.path.join(holder, "jump")
+    made = False if forced_fail else _make_junction(link, ext)
+    if not made:
+        skip(prefix + "-link-refused", "本环境建不了目录联接（权限/工具缺失）")
+        skip(prefix + "-subpath-refused", "同上")
+        skip(prefix + "-no-follow-delete", "同上")
+        _tmpdir.drop(holder)
+        shutil.rmtree(ext, ignore_errors=True)
+        return
+    try:
+        check("junction-owned-false", _tmpdir.owned(link) is False)
+        refused = _tmpdir.drop(link) is False
+        check(prefix + "-link-refused", refused and os.path.exists(marker))
+        deep = os.path.join(link, "marker.txt")
+        refused2 = _tmpdir.drop(deep) is False
+        check(prefix + "-subpath-refused",
+              refused2 and _tmpdir.owned(deep) is False and os.path.exists(marker))
+        # 删包含链接的登记目录：只删链接本身，绝不进去删外部内容
+        ok_drop = _tmpdir.drop(holder) is True
+        check(prefix + "-no-follow-delete",
+              ok_drop and os.path.exists(marker) and not os.path.exists(link))
+    finally:
+        if os.path.exists(holder):
+            _tmpdir.drop(holder)
+        shutil.rmtree(ext, ignore_errors=True)
+
+
+def case_tmpdir_exact_ownership():
+    print("== 目录归属边界：只认登记的那一个完整目录 ==")
+
+    # 1. 自己建的完整目录能删
+    d = _tmpdir.make("tc_r2_own")
+    with open(os.path.join(d, "a.txt"), "w", encoding="utf-8") as f:
+        f.write("a")
+    check("own-drop-full-dir-ok", _tmpdir.drop(d) is True and not os.path.exists(d))
+
+    # 2. 自己建目录的普通子目录，不能单独 drop
+    p = _tmpdir.make("tc_r2_sub")
+    sub = os.path.join(p, "child")
+    os.makedirs(sub)
+    keep = os.path.join(sub, "keep.txt")
+    with open(keep, "w", encoding="utf-8") as f:
+        f.write("子目录里的数据")
+    check("sub-owned-false", _tmpdir.owned(sub) is False)
+    check("sub-drop-refused", _tmpdir.drop(sub) is False)
+    check("sub-drop-kept-file", os.path.exists(keep))
+    check("parent-drop-ok", _tmpdir.drop(p) is True and not os.path.exists(p))
+
+    # 3. 指到外部的目录联接：链接本身与链接内部子路径都必须拒绝
+    _junction_block("junction")
+
+    # 3b. 环境建不了链接时：只能 SKIP，不算 PASS（反向验证 skip 语义）
+    n_res, n_skip = len(RESULTS), len(SKIPS)
+    _junction_block("junction-nolink", forced_fail=True)
+    check("no-link-is-skip-not-pass",
+          len(RESULTS) == n_res and len(SKIPS) == n_skip + 3,
+          "res %d->%d skip %d->%d" % (n_res, len(RESULTS), n_skip, len(SKIPS)))
+    del SKIPS[n_skip:]      # 这三条是探针，不进最终统计
+
+    # 4. 没登记过的目录（真实存在）一定不在 cleanup_all 的处理范围里
+    outside = tempfile.mkdtemp(prefix="tc_r2_outside_")
+    try:
+        check("cleanup-scope-registered-only",
+              outside not in _tmpdir._CREATED and _tmpdir.owned(outside) is False
+              and _tmpdir.drop(outside) is False and os.path.isdir(outside))
+    finally:
+        shutil.rmtree(outside, ignore_errors=True)
+
+    # 5. 同名路径重建（删掉后原路径又建了个目录）不算“自己的”
+    r = _tmpdir.make("tc_r2_reborn")
+    _tmpdir.drop(r)
+    os.makedirs(r)
+    try:
+        check("recreated-path-refused", _tmpdir.owned(r) is False
+              and _tmpdir.drop(r) is False and os.path.isdir(r))
+    finally:
+        os.rmdir(r)
+
+
 # ================================================================ main
 def main():
     case_build_gate()
@@ -886,6 +993,7 @@ def main():
     case_tmpdir_safety()
     case_save_failure_paths()
     case_tmpdir_hygiene()
+    case_tmpdir_exact_ownership()
 
     failed = [n for n, ok in RESULTS if not ok]
     print("")
