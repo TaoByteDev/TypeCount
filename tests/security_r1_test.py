@@ -15,11 +15,10 @@ import subprocess
 import sys
 import tempfile
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BASE = os.path.join(tempfile.gettempdir(), "tc_sec_r1")
+import _tmpdir
 
-shutil.rmtree(BASE, ignore_errors=True)
-os.makedirs(BASE, exist_ok=True)
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE = _tmpdir.make("tc_sec_r1")     # 本次独占目录，只删这一份（v1.4.6）
 os.environ["TYPECOUNT_DIR"] = BASE
 os.environ["TYPECOUNT_NO_ACL"] = "1"
 os.environ.pop("TYPECOUNT_NO_APPS", None)

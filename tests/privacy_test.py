@@ -27,11 +27,12 @@ import subprocess
 import sys
 import tempfile
 
+import _tmpdir
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-BASE = os.path.join(tempfile.gettempdir(), "tc_privacy")
-shutil.rmtree(BASE, ignore_errors=True)
+BASE = _tmpdir.make("tc_privacy")   # 本次独占目录，只删这一份（v1.4.6）
 os.environ["TYPECOUNT_DIR"] = BASE
 os.environ["TYPECOUNT_NO_ACL"] = "1"
 
@@ -128,9 +129,7 @@ def case_stats_schema_only():
 
 
 def case_stats_acl():
-    d = os.path.join(tempfile.gettempdir(), "tc_privacy_acl")
-    shutil.rmtree(d, ignore_errors=True)
-    os.makedirs(d)
+    d = _tmpdir.make("tc_privacy_acl")      # 独占目录，不碰固定名（v1.4.6）
     ok_harden = tc.harden_data_dir(d)
     out = subprocess.run(["icacls", d], stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, timeout=30)
@@ -140,7 +139,7 @@ def case_stats_acl():
     grants = txt.count("(F)")
     check("stats-acl", ok_harden and not has_everyone and me in txt,
           "harden=%s Everyone=%s 全文权限条目=%d" % (ok_harden, has_everyone, grants))
-    shutil.rmtree(d, ignore_errors=True)
+    tc._tmpdir_deleted = _tmpdir.drop(d)    # 只删本进程建的这一份
 
 
 def case_stats_corrupt():

@@ -25,11 +25,12 @@ import sys
 import tempfile
 import time
 
+import _tmpdir
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-BASE = os.path.join(tempfile.gettempdir(), "tc_safety")
-shutil.rmtree(BASE, ignore_errors=True)
+BASE = _tmpdir.make("tc_safety")   # 本次独占目录，只删这一份（v1.4.6）
 os.environ["TYPECOUNT_DIR"] = BASE
 os.environ["TYPECOUNT_NO_ACL"] = "1"      # 本测试自己单独验 ACL，别在导入时就改
 

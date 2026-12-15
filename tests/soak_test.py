@@ -30,6 +30,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+import _tmpdir  # noqa: E402  本次独占临时目录（v1.4.6）
 
 
 class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
@@ -85,10 +86,13 @@ def main():
     ap.add_argument("--csv", default="")
     args = ap.parse_args()
 
-    base = os.environ.get("TYPECOUNT_SOAK_DIR") or os.path.join(tempfile.gettempdir(), "tc_soak")
-    # 允许外部指定数据目录：构建关卡与真实长跑不能共用同一个目录，否则互抢单实例锁
-    shutil.rmtree(base, ignore_errors=True)
-    os.makedirs(base, exist_ok=True)
+    # v1.4.6：调用方用 TYPECOUNT_SOAK_DIR 指定目录时，只在其下开本次独占子目录，
+    # 绝不删调用方给的那个目录（以前的 rmtree(base) 会连它一起删掉）。
+    env_base = os.environ.get("TYPECOUNT_SOAK_DIR")
+    if env_base:
+        base = _tmpdir.make_in(env_base, "soak_run")
+    else:
+        base = _tmpdir.make("tc_soak")
     os.environ["TYPECOUNT_DIR"] = base
 
     import typecount as tc

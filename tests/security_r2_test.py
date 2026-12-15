@@ -24,11 +24,10 @@ import tempfile
 import threading
 import time
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BASE = os.path.join(tempfile.gettempdir(), "tc_sec_r2")
+import _tmpdir
 
-shutil.rmtree(BASE, ignore_errors=True)
-os.makedirs(BASE, exist_ok=True)
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE = _tmpdir.make("tc_sec_r2")     # 本次独占目录，只删这一份（v1.4.6）
 os.environ["TYPECOUNT_DIR"] = BASE
 os.environ["TYPECOUNT_NO_ACL"] = "1"
 os.environ.pop("TYPECOUNT_NO_APPS", None)
@@ -120,9 +119,10 @@ def case_decide_hook():
     check("decide-first-tick-none", tc.decide_hook_action(
         now, far, 10, 10, 900, None, cool) == "none")
 
-    # 32 位 tick 回绕：4294967000 → 500。只比较相等，回绕不该算成"没输入"
-    check("decide-wrap-detected", tc.decide_hook_action(
-        now, far, 10, 10, 500, 4294967000, cool) == "rehook")
+    # 32 位 tick 回绕：4294967000 → 500。回绕这一下差值不可信，
+    # 必须返回 none（v1.4.6 修正：以前会把回绕当成"有输入"）
+    check("decide-wrap-moment-none", tc.decide_hook_action(
+        now, far, 10, 10, 500, 4294967000, cool) == "none")
     # 回绕后恰好相等（同一 tick）：仍然按"没输入"处理
     check("decide-wrap-equal", tc.decide_hook_action(
         now, far, 10, 10, 500, 500, cool) == "none")
@@ -560,6 +560,242 @@ def case_settings():
           set(raw.keys()) <= set(tc.DEFAULT_SETTINGS.keys()), str(sorted(raw)))
 
 
+# ================================================================ 6. tick 回绕
+def case_tick_wrap():
+    print("== 32 位 tick 回绕：回绕本身不许触发重装 ==")
+    now = 30000.0
+    far = now - tc.HOOK_STALL_SEC - 10
+    cool = now - tc.HOOK_REHOOK_COOLDOWN - 1
+
+    # 回绕前：正常递增 + 我们收不到键 → 允许判可疑
+    check("wrap-before-increasing", tc.decide_hook_action(
+        now, far, 10, 10, 4294967100, 4294967000, cool) == "rehook")
+    # 回绕瞬间：值突然变小 → 一律不动，回绕本身不能当"有输入"
+    check("wrap-moment-none", tc.decide_hook_action(
+        now, far, 10, 10, 400, 4294967100, cool) == "none")
+    # 回绕之后：两边都是小值、正常递增 → 该判还可以判（不是把之后的输入全忽略）
+    check("wrap-after-increasing", tc.decide_hook_action(
+        now, far, 10, 10, 900, 400, cool) == "rehook")
+    # 回绕之后完全没输入：仍然不动
+    check("wrap-after-flat", tc.decide_hook_action(
+        now, far, 10, 10, 900, 900, cool) == "none")
+
+    # 连续多轮健康检查：回绕前后都要按预期走
+    stub = _Stub()
+    real_tick = tc._system_input_tick
+    real_rehook = tc.request_rehook
+    real_ping = tc.ping_pump
+    real_drain = tc.drain_hook_exc_log
+    seq = [4294967000, 4294967100, 400, 900, 1300]
+    pos = {"i": 0}
+
+    def next_tick():
+        i = pos["i"]
+        pos["i"] = min(i + 1, len(seq) - 1)
+        return seq[i]
+
+    tc._system_input_tick = next_tick
+    tc.request_rehook = stub
+    tc.ping_pump = lambda timeout=1.0: True
+    tc.drain_hook_exc_log = lambda: None
+    tc.KEY_MONO[0] = now - tc.HOOK_STALL_SEC - 5
+    tc.HEALTH_STATE.update({"last_seen": tc.LISTENER.counters()["seen"],
+                            "input_tick": seq[0], "last_action": -1e9,
+                            "suspect": 0, "wrap": 0})
+    tc.HOOK_CLOSING[0] = False
+    try:
+        results = [tc.health_tick(now + i * 10) for i in range(5)]
+        # 逐轮：先见到 4294967100（可疑1）→ 回绕轮（none）→ 900（可疑1）→ 1300（重装）
+        check("wrap-health-round0-none", results[0] == "none", results[0])
+        check("wrap-health-round1-confirming", results[1] == "confirming", results[1])
+        check("wrap-health-round2-none", results[2] == "none", results[2])
+        check("wrap-health-round3-confirming", results[3] == "confirming", results[3])
+        check("wrap-health-round4-rehook", results[4] == "rehook", results[4])
+        check("wrap-health-one-rehook", stub.rehooks == 1, str(stub.rehooks))
+        check("wrap-health-wrap-counted", tc.HEALTH_STATE["wrap"] >= 1,
+              str(tc.HEALTH_STATE["wrap"]))
+    finally:
+        tc._system_input_tick = real_tick
+        tc.request_rehook = real_rehook
+        tc.ping_pump = real_ping
+        tc.drain_hook_exc_log = real_drain
+
+
+# ================================================================ 7. 临时目录安全
+def case_tmpdir_safety():
+    print("== 测试临时目录：独占、只删自己的 ==")
+    a = _tmpdir.make("tc_r2_probe")
+    b = _tmpdir.make("tc_r2_probe")
+    check("tmpdir-exists", os.path.isdir(a) and os.path.isdir(b))
+    check("tmpdir-unique", a != b)
+    check("tmpdir-under-temp", os.path.abspath(a).startswith(
+        os.path.abspath(tempfile.gettempdir()) + os.sep), a)
+    check("tmpdir-rt1-owned", _tmpdir.owned(a) and _tmpdir.owned(b))
+    check("tmpdir-rt2-foreign-refused", _tmpdir.owned(
+        os.path.join(tempfile.gettempdir(), "tc_not_ours")) is False)
+
+    # 拒绝删外来目录：必须真的拒绝，且目录还在
+    outside = _tmpdir.make("tc_r2_outside")
+    keep = os.path.join(outside, "keep.txt")
+    with open(keep, "w", encoding="utf-8") as f:
+        f.write("x")
+    stranger = os.path.join(tempfile.gettempdir(), "tc_r2_stranger_should_not_exist")
+    check("tmpdir-drop-stranger-false", _tmpdir.drop(stranger) is False)
+    check("tmpdir-keep-file-intact", os.path.exists(keep))
+
+    # 清理失败要明确报出来，且不扩大范围
+    # 注意：这里不能真让 cleanup_all 删目录（BASE 和 .bak 还在用），
+    # 所以用一个"只对 victim 报错、其它假装成功"的假 rmtree。
+    real_rmtree = shutil.rmtree
+    victim = _tmpdir.make("tc_r2_fail")
+
+    def angry(path, *a, **k):
+        if os.path.abspath(path) == os.path.abspath(victim):
+            raise OSError("模拟占用")
+        return None                            # 假装删掉，别真的动 BASE
+
+    shutil.rmtree = angry
+    try:
+        ok = _tmpdir.cleanup_all()
+    finally:
+        shutil.rmtree = real_rmtree
+        real_rmtree(victim, ignore_errors=True)
+    check("tmpdir-cleanup-reports-failure", ok is False, str(ok))
+
+    # 静态检查（AST，不看字符串字面量）：不许 rmtree 一个 gettempdir 拼出来的固定路径
+    import ast
+    bad = []
+
+    def _is_gettempdir(node):
+        return (isinstance(node, ast.Call) and
+                isinstance(node.func, ast.Attribute) and
+                node.func.attr == "join" and
+                isinstance(node.func.value, ast.Attribute) and
+                node.func.value.attr == "path" and
+                node.args and isinstance(node.args[0], ast.Call) and
+                isinstance(node.args[0].func, ast.Attribute) and
+                node.args[0].func.attr == "gettempdir")
+
+    for name in os.listdir(os.path.join(ROOT, "tests")):
+        if not name.endswith(".py"):
+            continue
+        src = read(os.path.join(ROOT, "tests", name))
+        try:
+            tree = ast.parse(src)
+        except SyntaxError:
+            bad.append(name + "(syntax)")
+            continue
+        fixed = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and _is_gettempdir(node.value):
+                for t in node.targets:
+                    if isinstance(t, ast.Name):
+                        fixed.add(t.id)
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and
+                    isinstance(node.func, ast.Attribute) and
+                    node.func.attr == "rmtree"):
+                continue
+            for arg in node.args:
+                if _is_gettempdir(arg):
+                    bad.append(name + "(literal)")
+                elif isinstance(arg, ast.Name) and arg.id in fixed:
+                    bad.append(name + "(" + arg.id + ")")
+    check("tests-no-fixed-temp-rmtree", not bad, str(sorted(set(bad))))
+
+    for name in ("security_r1_test.py", "security_r2_test.py"):
+        src = read(os.path.join(ROOT, "tests", name))
+        needle = "shutil.rmtree(" + "BASE"      # 拼出来，避免本检查自己被扫到
+        check("r1r2-use-mkdtemp", "_tmpdir.make(" in src and needle not in src, name)
+
+
+# ================================================================ 8. 保存失败语义
+def case_save_failure_paths():
+    print("== settings 保存失败：不许半成功 ==")
+    import unittest.mock as mock
+
+    _wipe_settings()
+    tc.load_settings(force=True)
+    tc.save_settings({"collect_apps": False})
+    tc.save_settings({"collect_apps": False})     # 让 .bak 也是一份可解析的旧版本
+    tc.load_settings(force=True)
+    main_before = read(tc.SETTINGS_FILE)
+    bak_before = read(tc.SETTINGS_BAK)
+    tmp_path = tc.SETTINGS_FILE + ".tmp"
+    bak_tmp_path = tc.SETTINGS_BAK + ".tmp"
+    real_open = open
+
+    def guarded_open(path, *a, **k):
+        p = str(path)
+        if p == tmp_path and getattr(guarded_open, "boom", None) == "tmp":
+            raise OSError(28, "No space left on device")
+        if p == bak_tmp_path and getattr(guarded_open, "boom", None) == "bak":
+            raise OSError(28, "No space left on device")
+        return real_open(path, *a, **k)
+
+    # 1) 临时文件写入失败（磁盘满）
+    guarded_open.boom = "tmp"
+    with mock.patch("builtins.open", guarded_open):
+        r = tc.save_settings({"collect_apps": True})
+    check("save-tmp-write-fail-false", r is False, str(r))
+    check("save-tmp-write-fail-main-intact", read(tc.SETTINGS_FILE) == main_before)
+    check("save-tmp-write-fail-no-tmp", not os.path.exists(tmp_path))
+
+    # 2) 备份写入失败：必须整体失败，不能覆盖主文件
+    guarded_open.boom = "bak"
+    with mock.patch("builtins.open", guarded_open):
+        r = tc.save_settings({"collect_apps": True})
+    guarded_open.boom = None
+    check("save-bak-write-fail-false", r is False, str(r))
+    check("save-bak-write-fail-main-intact", read(tc.SETTINGS_FILE) == main_before)
+    check("save-bak-write-fail-bak-intact", read(tc.SETTINGS_BAK) == bak_before)
+    check("save-bak-write-fail-cache-old", tc.apps_enabled() is False)
+    check("save-bak-write-fail-no-tmp", not os.path.exists(tmp_path))
+
+    # 3) 备份位置被一个非空目录占着：清不掉就必须整体放弃，且不动那个目录里的东西
+    real_bak = tc.SETTINGS_BAK
+    keep_bak = real_bak + ".saved"
+    if os.path.exists(real_bak):
+        os.replace(real_bak, keep_bak)
+    os.makedirs(real_bak, exist_ok=True)
+    inner = os.path.join(real_bak, "user_file.txt")
+    with open(inner, "w", encoding="utf-8") as f:
+        f.write("不要删我")
+    try:
+        r = tc.save_settings({"collect_apps": True})
+    finally:
+        check("save-bak-clear-fail-false", r is False, str(r))
+        check("save-bak-clear-fail-main-intact", read(tc.SETTINGS_FILE) == main_before)
+        check("save-bak-clear-fail-inner-kept", os.path.exists(inner))
+        shutil.rmtree(real_bak, ignore_errors=True)
+        if os.path.exists(keep_bak):
+            os.replace(keep_bak, real_bak)
+
+    # 4) 主文件替换失败
+    real_replace = tc.os.replace
+
+    def boom_replace(src, dst):
+        raise OSError(13, "Permission denied")
+
+    tc.os.replace = boom_replace
+    try:
+        r = tc.save_settings({"collect_apps": True})
+    finally:
+        tc.os.replace = real_replace
+    check("save-replace-fail-false", r is False, str(r))
+    check("save-replace-fail-main-intact", read(tc.SETTINGS_FILE) == main_before)
+    check("save-replace-fail-no-tmp", not os.path.exists(tmp_path))
+
+    # 5) 五次失败之后，旧设置仍然能正常读回（可恢复副本没丢）
+    tc._SETTINGS_CACHE[0] = None
+    tc.load_settings(force=True)
+    check("save-fail-still-recoverable", tc.apps_enabled() is False)
+    check("save-fail-then-save-ok", tc.save_settings({"collect_apps": True}) is True)
+    tc._SETTINGS_CACHE[0] = None
+    tc.load_settings(force=True)
+    check("save-ok-after-failures", tc.apps_enabled() is True)
+
+
 # ================================================================ main
 def main():
     case_build_gate()
@@ -570,6 +806,9 @@ def main():
     case_closing_gate()
     case_instance_paths()
     case_settings()
+    case_tick_wrap()
+    case_tmpdir_safety()
+    case_save_failure_paths()
 
     failed = [n for n, ok in RESULTS if not ok]
     print("")

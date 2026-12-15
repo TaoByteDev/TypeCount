@@ -21,12 +21,12 @@ import sys
 import tempfile
 import time
 
+import _tmpdir
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-BASE = os.path.join(tempfile.gettempdir(), "tc_fix141")
-shutil.rmtree(BASE, ignore_errors=True)
-os.makedirs(BASE, exist_ok=True)
+BASE = _tmpdir.make("tc_fix141")     # 本次独占目录，只删这一份（v1.4.6）
 os.environ["TYPECOUNT_DIR"] = BASE
 os.environ["TYPECOUNT_NO_ACL"] = "1"
 

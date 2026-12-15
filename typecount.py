@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-打字统计 TypeCount  v1.4.5
+打字统计 TypeCount  v1.4.6
 ----------------
 后台静默监听全局按键（中文、英文、数字、符号、表情面板全都算），
 每 5 秒把增量落盘，每晚 22:00 弹出「今天打了多少」。
@@ -28,7 +28,7 @@ import threading
 import time
 import traceback
 
-VERSION = "1.4.5"
+VERSION = "1.4.6"
 
 REPORT_HOUR = int(os.environ.get("TYPECOUNT_REPORT_HOUR", "22"))
 FLUSH_SEC = 5.0
@@ -992,53 +992,96 @@ def _clean_settings(raw):
     return out
 
 
-def save_settings(s):
-    """原子写 settings.json（tmp → fsync → replace），路径同样防符号链接。
+def _unlink_quiet(path):
+    """尽量删掉一个文件，删不掉也不闹。只用于自己刚写的临时文件。"""
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
-    v1.4.5 安全整改 R2：
-    - 覆盖前把当前能解析的 settings.json 留一份 .bak，写坏可回滚；
-    - replace 之后尽力 fsync 目录，减少断电后目录项半截；
-    - 任何一步失败都不动已有的 settings.json，返回 False 让调用方回滚 UI。
+
+def save_settings(s):
+    """原子写 settings.json（tmp → fsync → 备份 → replace），路径同样防符号链接。
+
+    v1.4.6 第三轮修正后的统一失败策略：**任何一步失败都算保存失败**，
+    返回 False，主文件与内存缓存都不动，界面必须回退勾选状态。
+    不再出现"备份失败但照样覆盖主文件"——那会把用户唯一可回滚的旧副本写没。
+
+    步骤与失败处理：
+      1. 清 tmp        失败 → 不保存
+      2. 写 tmp+fsync  失败 → 删 tmp，不保存（磁盘满走这条）
+      3. 备份旧文件    失败 → 删 tmp，不保存（保住可回滚副本）
+      4. replace 主文件 失败 → 删 tmp，不保存
+      5. 目录 fsync    失败 → 只是尽力而为，不算失败
     """
     clean = _clean_settings(s)
+    tmp = SETTINGS_FILE + ".tmp"
     try:
         ensure_data_dir()
-        tmp = SETTINGS_FILE + ".tmp"
-        if not _clear_tmp(tmp):
-            log_error("设置临时文件清理失败，本次不保存设置")
-            return False
+    except Exception:
+        log_error("数据目录创建失败，本次不保存设置")
+        return False
+
+    if not _clear_tmp(tmp):
+        log_error("设置临时文件清理失败，本次不保存设置")
+        return False
+    try:
         with open(tmp, "wb") as f:
             f.write(json.dumps(clean, ensure_ascii=False, sort_keys=True).encode("utf-8"))
             f.flush()
             os.fsync(f.fileno())
-        # 覆盖前留底：只有「当前文件确实能解析」才当作可回滚的旧版本
-        try:
-            if os.path.exists(SETTINGS_FILE):
-                old, old_ok = _read_settings_file(SETTINGS_FILE)
-                if old_ok:
-                    _clear_tmp(SETTINGS_BAK)
-                    with open(SETTINGS_BAK, "wb") as bf:
-                        bf.write(json.dumps(old, ensure_ascii=False,
-                                            sort_keys=True).encode("utf-8"))
-                        bf.flush()
-                        os.fsync(bf.fileno())
-        except Exception:
-            log_error("设置备份写入失败，继续保存主文件")
-        os.replace(tmp, SETTINGS_FILE)
-        try:
-            dfd = os.open(DATA_DIR, os.O_RDONLY)
-            try:
-                os.fsync(dfd)
-            finally:
-                os.close(dfd)
-        except Exception:
-            pass                                  # Windows 上目录 fsync 常不可用，尽力而为
-        _SETTINGS_CACHE[0] = dict(clean)
-        SETTINGS_LOAD_SOURCE[0] = "file"
-        return True
     except Exception:
-        log_error("设置保存失败")
+        log_error("设置临时文件写入失败（磁盘空间不足？），本次不保存设置")
+        _unlink_quiet(tmp)
         return False
+
+    # 覆盖前留底：只有「当前文件确实能解析」才当作可回滚的旧版本。
+    # 旧文件已经坏了就没有可丢的东西，直接覆盖属于修复。
+    # v1.4.6：备份也走 tmp → replace，写坏了不会把上一份 .bak 先删没。
+    if os.path.exists(SETTINGS_FILE):
+        old, old_ok = _read_settings_file(SETTINGS_FILE)
+        if old_ok:
+            bak_tmp = SETTINGS_BAK + ".tmp"
+            if os.path.islink(SETTINGS_BAK) or os.path.isdir(SETTINGS_BAK):
+                if not _clear_tmp(SETTINGS_BAK):      # 链接/目录先摘掉，别跟着写出去
+                    log_error("旧设置备份位置异常且清理失败，本次不保存设置")
+                    _unlink_quiet(tmp)
+                    return False
+            if not _clear_tmp(bak_tmp):
+                log_error("旧设置备份临时文件清理失败，本次不保存设置")
+                _unlink_quiet(tmp)
+                return False
+            try:
+                with open(bak_tmp, "wb") as bf:
+                    bf.write(json.dumps(old, ensure_ascii=False,
+                                        sort_keys=True).encode("utf-8"))
+                    bf.flush()
+                    os.fsync(bf.fileno())
+                os.replace(bak_tmp, SETTINGS_BAK)
+            except Exception:
+                log_error("旧设置备份写入失败，本次不保存设置（避免丢失可回滚副本）")
+                _unlink_quiet(bak_tmp)
+                _unlink_quiet(tmp)
+                return False
+
+    try:
+        os.replace(tmp, SETTINGS_FILE)
+    except Exception:
+        log_error("设置主文件替换失败，原文件保持不变")
+        _unlink_quiet(tmp)
+        return False
+
+    try:
+        dfd = os.open(DATA_DIR, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except Exception:
+        pass                                  # Windows 上目录 fsync 常不可用，尽力而为
+    _SETTINGS_CACHE[0] = dict(clean)
+    SETTINGS_LOAD_SOURCE[0] = "file"
+    return True
 
 
 def apps_enabled(settings=None):
@@ -2500,10 +2543,16 @@ def decide_hook_action(now, last_key_mono, seen, last_seen, input_tick,
     - **完全没键盘输入时永远判不出来**：钩子被摘、用户又一直不打字，从我们的
       视角和"用户没打字"一模一样。只有下一次真正按键并对不上账才会暴露。
     - **`GetLastInputInfo` 拿不到时（返回 None）一律不动作**，宁可漏判也不乱重装。
-    - **32 位 tick 回绕**（开机 49.7 天）：这里只做相等/不等比较，从不做
-      `now - tick` 这种减法，所以回绕不会算成"有输入"，也不会算成"没输入"。
+    - **32 位 tick 回绕**（开机 49.7 天）：`input_tick < last_input_tick` 视为回绕，
+    这一轮直接返回 "none"（差值不可信，绝不让回绕本身触发重装）。只跳过这一轮，
+    回绕后两边都是小值、正常递增，比较照旧生效，不会把回绕之后的输入一起忽略。
     """
     if input_tick is None or last_input_tick is None:
+        return "none"
+    if input_tick < last_input_tick:
+        # 32 位 tick 回绕的那一下：前后差值不可信（看起来"跳回过去"），
+        # 这一轮只看不动，绝不能让回绕本身当成"系统有输入"去触发重装。
+        # 注意只跳过这一轮：回绕之后两边都是小值、正常递增，比较逻辑照旧生效。
         return "none"
     if input_tick == last_input_tick:
         return "none"
@@ -2913,11 +2962,21 @@ class App(object):
     def on_toggle_apps(self):
         """勾选框回调：只改设置文件，不动历史数据。"""
         s = load_settings()
-        s["collect_apps"] = bool(self.apps_var.get())
+        want = bool(self.apps_var.get())
+        s["collect_apps"] = want
         if not save_settings(s):
             # 保存失败：界面回到实际生效值，不让开关骗人
             self.apps_var.set(apps_enabled())
             log_error("程序名开关保存失败，已回退到原状态")
+            try:
+                from tkinter import messagebox
+                messagebox.showwarning(
+                    "设置没保存",
+                    "这个开关没能写进磁盘，已恢复成原来的状态。\n"
+                    "可能是磁盘满或数据目录不可写，稍后再试。",
+                    parent=self.root)
+            except Exception:
+                pass                      # 弹不出来也不影响回退结果
             return
         if not s["collect_apps"]:
             # 关掉之后不再把内存里还没落盘的程序名写进去
