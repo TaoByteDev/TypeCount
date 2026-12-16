@@ -43,31 +43,64 @@ def drain(threads, default_timeout=5.0):
     return {"ok": not alive, "alive": alive, "waited": waited, "detail": detail}
 
 
-def verdict(drain_res, acct=None, mem=None, flush_error=""):
-    """汇总收尾结论。任何一项异常都不许判通过。
+def verdict(drain_res, acct=None, mem=None, flush_error="", save_scan=None):
+    """汇总收尾结论。任何一项异常都不许判通过，任何一项核不了也不许判通过。
 
-    返回 {"ok": bool, "reasons": [..]}，reasons 首个就是主因。
+    返回 {"ok", "result", "reasons", "unverified"}
+      result = "PASSED"    全部核验通过（三层计数 + 内存 + 线程 + 日志扫描完整且零失败）
+      result = "UNVERIFIED" 核心账目通过，但有东西核不了（每日分布 / 日志扫描）
+                            —— 明确不是通过，用不同名字，别和 PASSED 混
+      result = "FAILED"    明确失败，看 reasons 首位
+      ok 只等于 (result == "PASSED")，它不再兼任「差不多通过」。
     """
     reasons = []
+    unverified = []
+
     if not drain_res or not drain_res.get("ok"):
         reasons.append("THREAD_STUCK")
     if flush_error:
         reasons.append("FINAL_FLUSH_FAILED")
+
     if acct is None:
-        reasons.append("NO_ACCOUNT")     # 没账目就不许判过
-    elif not acct.get("ok"):
+        reasons.append("NO_ACCOUNT")        # 没账目就不许判过
+    elif not acct.get("core_ok"):
         reasons.append(acct.get("reason") or "COUNT_FAILED")
+    elif acct.get("status") != "OK":
+        # 核心对得上，但例如没给每日期望 → 每日分布无法验证
+        unverified.append("DIST_UNVERIFIED")
+
     if mem is None:
         reasons.append("NO_MEMORY_STATS")
     elif not mem.get("ok"):
         reasons.append("MEMORY_DRIFT")
-    return {"ok": not reasons, "reasons": reasons}
+
+    # 日志扫描：不完整 ≠ 零失败；确认有失败 ≠ 没事
+    if not save_scan:
+        unverified.append("LOG_SCAN_MISSING")
+    elif not save_scan.get("complete"):
+        unverified.append("LOG_SCAN_INCOMPLETE")
+    elif int(save_scan.get("count") or 0) > 0:
+        reasons.append("WRITE_FAILURES")
+
+    if reasons:
+        result = "FAILED"
+    elif unverified:
+        result = "UNVERIFIED"
+    else:
+        result = "PASSED"
+    return {"ok": result == "PASSED", "result": result,
+            "reasons": reasons, "unverified": unverified}
 
 
 def build_final(base, drain_res, acct, mem, flush_n=0, flush_error="",
                 save_scan=None):
-    """组装 final JSON。result 只在总数都对、线程都退、内存过关时才是 PASSED。"""
-    v = verdict(drain_res, acct, mem, flush_error)
+    """组装 final JSON。
+
+    result 只由 verdict() 给，不在这里自己拼；顺手把「哪一项没核」写成字段，
+    免得读报告的人只看 result 就以为是全绿。
+    """
+    v = verdict(drain_res, acct, mem, flush_error, save_scan)
+    scan_complete = bool(save_scan.get("complete")) if save_scan else False
     out = dict(base or {})
     out.update({
         "sent": acct.get("sent") if acct else None,
@@ -79,17 +112,25 @@ def build_final(base, drain_res, acct, mem, flush_n=0, flush_error="",
         "per_day": acct.get("per_day") if acct else None,
         "tolerance": acct.get("tolerance") if acct else None,
         "reason": (acct.get("reason") if acct else None),
+        "status": (acct.get("status") if acct else None),
         "detail": (acct.get("detail") if acct else ""),
-        "ok_count": bool(acct.get("ok")) if acct else False,
+        "ok_count": bool(acct.get("core_ok")) if acct else False,
+        "ok": bool(acct.get("ok")) if acct else False,
         "dist_verified": bool(acct.get("dist_verified")) if acct else False,
         "dist": (acct.get("dist") if acct else None),
+        "anomalies": (acct.get("anomalies") if acct else None),
         "ok_mem": bool(mem.get("ok")) if mem else False,
         "mem": mem,
         "threads": drain_res,
         "final_flush_keys": flush_n,
         "final_flush_error": flush_error,
         "save_scan": save_scan,
+        "log_scan_complete": scan_complete,
+        "log_scan_count": (int(save_scan.get("count") or 0) if save_scan else None),
+        "log_scan_verified": scan_complete and bool(save_scan),
         "fail_reasons": v["reasons"],
-        "result": "PASSED" if v["ok"] else "FAILED",
+        "unverified_items": v["unverified"],
+        "verified": v["result"] == "PASSED",
+        "result": v["result"],
     })
     return out

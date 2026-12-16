@@ -292,26 +292,50 @@ def main():
         expect_per_day = parse_expect_per_day(args.expect_per_day)
     except ValueError as e:
         expect_err = str(e)
-        print("!! --expect-per-day 解析失败：%s（本次按「无法验证分布」处理）" % e)
+        print("!! --expect-per-day 解析失败：%s（本次按「无法验证分布」处理，不能算通过）" % e)
 
-    acct = soak_metrics.account(
-        sent[0], saved[0], disk_days, kps=args.kps, flush_sec=tc.FLUSH_SEC,
-        expect_days=soak_metrics.expected_days(started_at.date().isoformat(),
-                                              ended_at.date().isoformat()),
-        expect_per_day=expect_per_day or None)
-    mem = soak_metrics.memory_stats(samples, threshold_mb=args.mem_budget_mb)
-    save_scan = soak_metrics.scan_save_failures(
-        [tc.LOG_FILE, tc.LOG_FILE + ".1"])
+    # 指标计算自己炸了（例如统计文件里有解析不了的字段）也必须留一份报告：
+    # 不许因为一个异常就什么都不写、什么都不打。R4.2 加了这层网。
+    internal_error = ""
+    try:
+        acct = soak_metrics.account(
+            sent[0], saved[0], disk_days, kps=args.kps, flush_sec=tc.FLUSH_SEC,
+            expect_days=soak_metrics.expected_days(started_at.date().isoformat(),
+                                                  ended_at.date().isoformat()),
+            expect_per_day=expect_per_day or None)
+        mem = soak_metrics.memory_stats(samples, threshold_mb=args.mem_budget_mb)
+        save_scan = soak_metrics.scan_save_failures(
+            [tc.LOG_FILE, tc.LOG_FILE + ".1"])
+    except Exception as e:
+        internal_error = "%s: %s" % (type(e).__name__, e)
+        acct = mem = save_scan = None
+        print("!! 指标计算异常：%s（照常写报告，判 FAILED）" % internal_error)
 
     print("\n== 结果 ==")
-    print("发出按键   : %d" % acct["sent"])
-    print("落盘累计   : %d" % acct["saved"])
-    print("磁盘合计   : %d（所有日期桶之和，长跑完整性看这个）" % acct["disk_total"])
-    print("当天桶     : %s = %d（只用于日报表，不参与完整性判定）"
-          % (acct["today_key"], acct["today_keys"]))
-    for k in sorted(acct["per_day"]):
-        print("  %s : %d" % (k, acct["per_day"][k]))
-    print("跨日容差   : ≤ %d 个键（只用于首末两天的每日分布）" % acct["tolerance"])
+    if acct is None:
+        print("计数校验   : 未完成（指标计算异常）")
+        print("内存校验   : 未完成")
+        print("写盘失败   : 未扫描")
+    else:
+        print("发出按键   : %d" % acct["sent"])
+        print("落盘累计   : %d" % acct["saved"])
+        print("磁盘合计   : %d（所有日期桶之和，长跑完整性看这个）" % acct["disk_total"])
+        print("当天桶     : %s = %d（只用于日报表，不参与完整性判定）"
+              % (acct["today_key"], acct["today_keys"]))
+        for k in sorted(acct["per_day"]):
+            print("  %s : %d" % (k, acct["per_day"][k]))
+        print("跨日容差   : ≤ %d 个键（只用于首末两天的每日分布）" % acct["tolerance"])
+        print("计数校验   : %s，%s"
+              % ("完整通过" if acct["ok"] else
+                 ("核心累计通过（每日分布未验证）" if acct["core_ok"]
+                  else "失败（%s）" % acct["reason"]),
+                 acct["detail"]))
+        print("每日分布   : %s" % ("已验证：" + acct["dist"]["note"] if acct["dist_verified"]
+                                   else "无法验证：" + acct["dist"]["note"]))
+        print("内存校验   : %s，%s" % ("通过" if mem["ok"] else "失败", mem["detail"]))
+        print("写盘失败   : %d 条（%s）"
+              % (save_scan["count"], "统计完整" if save_scan["complete"]
+                 else "统计不完整，不能当零失败：" + save_scan["note"]))
     print("跑时长     : %.1f 分钟（%s → %s）"
           % (elapsed / 60.0, started_at.strftime("%Y-%m-%d %H:%M:%S"),
              ended_at.strftime("%Y-%m-%d %H:%M:%S")))
@@ -319,19 +343,14 @@ def main():
                               else "失败，" + drain_res["detail"]))
     print("最终 flush : %s" % (("做了，补落盘 %d 个键" % flush_n) if drain_res["ok"]
                                else "跳过（线程没退，不允许 flush）"))
-    print("计数校验   : %s，%s" % ("通过" if acct["ok"] else "失败（%s）" % acct["reason"],
-                                  acct["detail"]))
-    print("每日分布   : %s" % ("已验证：" + acct["dist"]["note"] if acct["dist_verified"]
-                               else "无法验证：" + acct["dist"]["note"]))
-    print("内存校验   : %s，%s" % ("通过" if mem["ok"] else "失败", mem["detail"]))
-    print("写盘失败   : %d 条（%s）" % (save_scan["count"],
-                                     "统计完整" if save_scan["complete"]
-                                     else "统计不完整：" + save_scan["note"]))
 
-    v = soak_finalize.verdict(drain_res, acct, mem, flush_error)
-    ok = v["ok"]
-    if not ok:
+    v = soak_finalize.verdict(drain_res, acct, mem, flush_error, save_scan)
+    if v["reasons"]:
         print("FAILED 原因: %s" % ", ".join(v["reasons"]))
+    if v["unverified"]:
+        print("未验证项   : %s%s"
+              % (", ".join(v["unverified"]),
+                 "" if v["reasons"] else "（这些没法核，所以本次不算通过）"))
 
     if args.csv:
         if csv_f:
@@ -345,16 +364,28 @@ def main():
          "ended_at": ended_at.strftime("%Y-%m-%dT%H:%M:%S"),
          "elapsed_s": round(elapsed, 1), "planned_s": round(args.minutes * 60.0, 1),
          "kps": args.kps, "data_dir": base,
-         "save_failures": save_scan["count"],
-         "save_failures_complete": save_scan["complete"],
-         "save_failures_note": save_scan["note"],
+         "save_failures": save_scan["count"] if save_scan else None,
+         "save_failures_complete": save_scan["complete"] if save_scan else False,
+         "save_failures_note": save_scan["note"] if save_scan else "未扫描",
          "expect_per_day_error": expect_err},
         drain_res, acct, mem, flush_n=flush_n, flush_error=flush_error,
         save_scan=save_scan)
+    if internal_error:
+        # 指标没算出来：result 不能靠 build_final 的默认值混过去
+        final["result"] = "FAILED"
+        final["verified"] = False
+        final["internal_error"] = internal_error
+        final["fail_reasons"] = ["INTERNAL_ERROR"] + list(final["fail_reasons"])
     atomic_json(args.final_json, final)
 
-    print("RESULT: %s" % ("ALL EXPECTED" if ok else "FAILED"))
-    return 0 if ok else 1
+    if final["result"] == "PASSED":
+        rc, label = 0, "ALL EXPECTED"
+    elif final["result"] == "UNVERIFIED":
+        rc, label = 2, "UNVERIFIED"      # 独立退出码：脚本不能把它当 0 吞掉
+    else:
+        rc, label = 1, "FAILED"
+    print("RESULT: %s" % label)
+    return rc
 
 
 if __name__ == "__main__":

@@ -1,0 +1,1497 @@
+diff --git "a/docs/R4.2-\346\265\213\350\257\225\350\276\223\345\207\272.txt" "b/docs/R4.2-\346\265\213\350\257\225\350\276\223\345\207\272.txt"
+new file mode 100644
+index 0000000..06bbdf2
+--- /dev/null
++++ "b/docs/R4.2-\346\265\213\350\257\225\350\276\223\345\207\272.txt"
+@@ -0,0 +1,51 @@
++
++===== soak_metrics_test =====
++PASS 176 / FAIL 0
++RESULT: ALL EXPECTED
++rc=0
++
++===== soak_atomic_test =====
++PASS 33 / FAIL 0
++RESULT: ALL EXPECTED
++rc=0
++
++===== soak_finalize_test =====
++PASS 58 / FAIL 0
++RESULT: ALL EXPECTED
++rc=0
++
++===== packaging_test =====
++RESULT: ALL EXPECTED
++rc=0
++
++===== soak_r2/test_harness =====
++Ran 30 tests in 9.089s
++OK
++rc=0
++
++===== soak_test 短跑（无 --expect-per-day → UNVERIFIED / rc=2） =====
++发出按键   : 480
++落盘累计   : 480
++磁盘合计   : 480（所有日期桶之和，长跑完整性看这个）
++当天桶     : 2026-12-16 = 480（只用于日报表，不参与完整性判定）
++计数校验   : 核心累计通过（每日分布未验证），核心累计已对上：发出 480 = 落盘累计 480 = 磁盘合计 480；2026-12-16 那天桶 480；但每日分布无法验证：未提供每日期望计数（expect_per_day），只能核到「桶是否齐、合计是否对、桶内是否自洽」，每日分布本身无法验证
++每日分布   : 无法验证：未提供每日期望计数（expect_per_day），只能核到「桶是否齐、合计是否对、桶内是否自洽」，每日分布本身无法验证
++内存校验   : 通过，首段 12.93 MB / 末段 13.02 MB / 差 +0.10 MB；回归 跨度仅 0 分钟，不做 24h 外推；预算 1.5 MB/24h；异常样本 0 个
++写盘失败   : 0 条（统计不完整，不能当零失败：日志文件都不存在（本次没产生日志，也就无法确认「零失败」））
++线程收尾   : OK，线程均已确认退出：producer 0.004s, flusher 0.007s
++最终 flush : 做了，补落盘 0 个键
++未验证项   : DIST_UNVERIFIED, LOG_SCAN_INCOMPLETE（这些没法核，所以本次不算通过）
++RESULT: UNVERIFIED
++rc=2
++
++===== soak_test 负例（--expect-per-day 故意给错 → FAILED / rc=1） =====
++计数校验   : 失败（DAY_DIST_MISMATCH），每日分布不符：2026-12-16 实际 480 / 期望 300（容差 0）
++每日分布   : 已验证：单日运行，零容差
++FAILED 原因: DAY_DIST_MISMATCH
++未验证项   : LOG_SCAN_INCOMPLETE
++RESULT: FAILED
++rc=1
++
++===== build.ps1 -DryRun =====
++[19:23:32] VERSION-CONSISTENT py=1.4.6 iss=1.4.6 version_info=1.4.6 filevers=1,4,6,0
++[19:23:32] TESTS=WOULD_RUN suites=20
+diff --git "a/docs/\351\225\277\350\267\221\346\265\213\350\257\225R4.2-\351\252\214\346\224\266\347\273\223\350\256\272\344\270\200\350\207\264\346\200\247.md" "b/docs/\351\225\277\350\267\221\346\265\213\350\257\225R4.2-\351\252\214\346\224\266\347\273\223\350\256\272\344\270\200\350\207\264\346\200\247.md"
+new file mode 100644
+index 0000000..03fcd51
+--- /dev/null
++++ "b/docs/\351\225\277\350\267\221\346\265\213\350\257\225R4.2-\351\252\214\346\224\266\347\273\223\350\256\272\344\270\200\350\207\264\346\200\247.md"
+@@ -0,0 +1,233 @@
++# 长跑测试 R4.2：验收结论一致性修复
++
++基于提交 `7485988728a5765de1a487241435e2eb1d050313`（R4.1）。
++
++本轮只做一件事：**让报告里每一项状态和最终 PASSED / FAILED / UNVERIFIED 结论对得上**。
++不新增功能，不改键盘统计核心，不改 UI、托盘、安装程序、版本号（仍 1.4.6）。
++
++---
++
++## 一、四个问题的根因
++
++### 1. 每日分布未验证，却报 PASSED
++
++**根因**：`account()` 里 `ok` 承担了两个含义。走 `OK_UNVERIFIED_DIST` 分支时只改了
++`status`/`reason`/`detail`，**没有动 `ok`**，于是 `ok` 停在初始值 `True`；
++`verdict()` 只看 `acct.get("ok")`，自然判过。R4.1 的 `s11-unverified-not-ok-label`
++甚至把这个错误写进了断言（`a["ok"] is True and a["status"] != "OK"`）——测试和实现
++一起错，谁也没拦住谁。
++
++**修法**（不含降级）：
++- `ok` 从此**只代表完整通过**（`status == "OK"`）；
++- 新增 `core_ok`（累计/合计/桶集合/桶内自洽全过，不含每日分布）和 `verified`；
++- 最终结论新增第三种状态 `UNVERIFIED`，名字与 `PASSED` 完全不同，`verified=False`；
++- 退出码独立：`PASSED`=0、`FAILED`=1、`UNVERIFIED`=2，脚本无法把它当 0 吞掉。
++- `check_distribution()` 补了「每日期望不完整」分支：缺哪天的期望就不判、只标
++  「无法验证」，**不按 0 处理**，也不报成 mismatch（旧逻辑会把缺的那天当期望 0，
++  于是错报 `DAY_DIST_MISMATCH`——把「没证据」说成「有偏差」同样是撒谎）。
++
++### 2. 日志扫描不完整，却报 PASSED
++
++**根因**：`save_scan` 只被 `print()` 出来，从没进过 `verdict()`。
++`scan_save_failures()` 已经很谨慎地返回了 `complete=False`，但这个信号在最后一跳丢了。
++
++**修法**：
++- `verdict()` 新增 `save_scan` 参数，三种情形分开：
++  - `save_scan` 缺失 → `LOG_SCAN_MISSING`（未验证）
++  - `complete=False` → `LOG_SCAN_INCOMPLETE`（未验证，**不是失败**：证据不完整 ≠ 确认有失败）
++  - `complete=True` 且 `count>0` → `WRITE_FAILURES`（明确失败）
++- final 报告新增 `log_scan_complete` / `log_scan_count` / `log_scan_verified` 三个字段，
++  「确认零失败」和「无法确认失败数量」在报告里不可能再混成一个 0。
++
++### 3. 脏数据导致异常退出
++
++**根因**：`bucket_inconsistency()` 里 `int(v.get("keys", 0) or 0)` 在 try 之外。
++`{"keys": "abc"}` → `ValueError` 直接穿出 `account()`、穿出 `soak_test.main()`，
++**一份报告都不留**。同时 `day_keys()` 对脏字段静默按 0 计，导致
++`{"keys": "abc"}` 和 `{"keys": 0}` 在账目上完全一样——坏了也说不出来。
++
++**修法**：
++- 新增 `data_anomalies(days)`：只报不符合 stats.json 约定的东西（对照
++  `typecount.new_day()` / `_clean_day()`）——`days` 不是对象、日期键不是
++  `YYYY-MM-DD`、桶不是对象、缺 `keys`、`keys` 是 bool/非整数/负数、`hourly`
++  不是 24 格非负整数。`days` 为 None 视作空账，不算格式错误。
++- `account()` 第一步就跑它，命中即 `DATA_FORMAT_ERROR`、`ok/core_ok/verified` 全 False，
++  detail 点名到「哪天.哪个字段.为什么」。放在最前面是为了不出现「合计居然对得上
++  所以放行」。
++- `bucket_inconsistency()` 改成全部走 `_is_plain_int` 判定，解析不了就跳过（交给
++  格式错误层报），**任何输入都不抛异常**。
++- `soak_test` 再加一层网：指标计算本身抛异常也照常写 final.json，reason 记
++  `INTERNAL_ERROR`、`result=FAILED`，绝不留白退出。
++
++### 4. 原子写故障测试覆盖不足
++
++**根因**：R4.1 的 A4 只注入了 `os.fsync`，flush 失败和 replace 失败没有各自独立
++用例；A5 用的是 Windows 文件占用，属于**平台相关**行为，但当时没标注。
++
++**修法**：
++- `soak_atomic` 开两个可替换入口 `_open` / `_replace`（默认就是内置 `open` /
++  `os.replace`），测试不必去 patch 全局 `builtins.open`。
++- 用例拆开：A4 flush、A5 fsync、A6 replace（注入，平台无关）、A7 replace
++  （Windows 真实共享冲突，**明确标注平台相关**）、A9 open 失败。
++- 每种失败统一三条断言：返回 False、**原文件字节逐一比对未变**、`.tmp` 不残留。
++
++---
++
++## 二、修改文件清单
++
++| 文件 | 改了什么 |
++| --- | --- |
++| `tests/soak_metrics.py` | 新增 `data_anomalies()` / `_is_plain_int()`；`bucket_inconsistency()` 全防御；`check_distribution()` 加「期望不完整」分支；`account()` 加 `DATA_FORMAT_ERROR` 分支与 `core_ok`/`verified`；`REASONS` 加一项 |
++| `tests/soak_finalize.py` | `verdict()` 接 `save_scan`、加 `unverified` 列表、返回三态 `result`；`build_final()` 输出 `log_scan_*`、`unverified_items`、`verified`，`ok_count` 改用 `core_ok` |
++| `tests/soak_test.py` | 把 `save_scan` 传进结论；打印区分「完整通过/核心通过/失败」；三态退出码；指标计算异常仍写报告（`INTERNAL_ERROR`） |
++| `tests/soak_atomic.py` | 增加 `_open` / `_replace` 注入点（行为不变） |
++| `tests/soak_atomic_test.py` | 重写用例：A4/A5/A6 独立覆盖，A7 标平台相关，新增 A9；断言 20 → 33 条 |
++| `tests/soak_metrics_test.py` | 修正 S3/S4 的错误断言（原来断言 `ok` 为真）；S11 未验证态改为断言 `ok=False`；新增 S13/S14/S15 |
++| `tests/soak_finalize_test.py` | F3/F4 补 `save_scan`；新增 F5（日志完整性进结论）、F6（三态互斥）；断言 36 → 58 条 |
++| `tests/soak_r2/launcher.ps1` | 退出码 2 → mapped 20，不混进 11（崩溃） |
++| `tests/soak_r2/watchdog.ps1` | mapped 20 视为终态 `unverified-exit`，不重启 |
++| `tests/soak_r2/test_harness.py` | 新增 2 条：launcher 映射、watchdog 不重启 |
++| `packaging/build.ps1` | 关卡新增 `PASS-UNVERIFIED` 判定与汇总计数，日志里显式写出「未完全验证」 |
++
++完整 diff 见同目录 `R4.2-Diff.txt`（`git diff --cached` 原样导出）。
++
++---
++
++## 三、新增测试清单
++
++**soak_metrics_test（85 → 176 条）**
++- S13 脏字段 10 组：`keys` 为 str / None / bool / 负数 / 浮点 / 对象 / 缺失，
++  桶不是对象，`hourly` 少一格 / 含负数——每组三条：`data_anomalies` 认出字段名、
++  `account()` 不抛异常、判 `DATA_FORMAT_ERROR` 且 `ok/core_ok/verified` 全 False。
++- S14 期望不完整 / 值解析不了 → `verified=False` 且**不产生 mismatch**；完整覆盖 → True；
++  区间外的多余期望 → 忽略。
++- S15 五种 status 的一致性矩阵：`ok` 只在 `OK` 时为真、`core_ok` 只在
++  `OK`/`OK_UNVERIFIED_DIST` 为真、`verified` 与 `ok` 同步、`status ∈ REASONS`。
++
++**soak_atomic_test（20 → 33 条）**
++- A4 flush 失败、A5 fsync 失败、A6 replace 失败（注入）、A9 open 失败（注入）：
++  各 3 条 + 注入是否恢复。
++- A7 Windows 共享冲突：3 条，并打印平台提示。
++
++**soak_finalize_test（36 → 58 条）**
++- F5：日志不完整 → `UNVERIFIED` 且**不列入失败原因**；日志缺失 → `LOG_SCAN_MISSING`；
++  确认 2 条失败 → `FAILED`/`WRITE_FAILURES`；final 字段 `log_scan_complete/verified` 同步。
++- F6：三态互斥 + `result/verified/fail_reasons/unverified_items` 互相自洽；
++  `UNVERIFIED` 里不含 "PASSED" 字样；`ok_count=True` 而 `ok=False`。
++
++**soak_r2/test_harness（28 → 30 条）**
++- `test_launcher_maps_unverified_to_20`、`test_unverified_exit_is_terminal`
++  （真跑 watchdog `-DryRun`，断言 reason=`unverified-exit`、不写 restarts.json）。
++
++---
++
++## 四、每种最终状态的示例报告
++
++由 `build_final()` 用合成数据生成，字段原样摘录。
++
++**PASSED**（三层计数 + 内存 + 线程 + 日志扫描全过）
++```json
++{"result": "PASSED", "verified": true, "status": "OK", "reason": "OK",
++ "ok": true, "ok_count": true, "dist_verified": true,
++ "log_scan_complete": true, "log_scan_count": 0,
++ "fail_reasons": [], "unverified_items": []}
++```
++
++**UNVERIFIED**（核心累计全对，每日分布和日志扫描核不了）
++```json
++{"result": "UNVERIFIED", "verified": false, "status": "OK_UNVERIFIED_DIST",
++ "reason": "OK_UNVERIFIED_DIST", "ok": false, "ok_count": true,
++ "dist_verified": false, "log_scan_complete": false, "log_scan_count": 0,
++ "fail_reasons": [], "unverified_items": ["DIST_UNVERIFIED", "LOG_SCAN_INCOMPLETE"]}
++```
++
++**FAILED**（统计文件里 `keys` 是字符串）
++```json
++{"result": "FAILED", "verified": false, "status": "DATA_FORMAT_ERROR",
++ "reason": "DATA_FORMAT_ERROR", "ok": false, "ok_count": false,
++ "dist_verified": false, "log_scan_complete": true, "log_scan_count": 0,
++ "fail_reasons": ["DATA_FORMAT_ERROR"], "unverified_items": []}
++```
++
++真机短跑实测（`--minutes 0.4 --kps 20`，无 `--expect-per-day`）：
++```
++计数校验   : 核心累计通过（每日分布未验证），核心累计已对上：发出 480 = 落盘累计 480 = 磁盘合计 480
++每日分布   : 无法验证：未提供每日期望计数
++写盘失败   : 0 条（统计不完整，不能当零失败：日志文件都不存在）
++未验证项   : DIST_UNVERIFIED, LOG_SCAN_INCOMPLETE（这些没法核，所以本次不算通过）
++RESULT: UNVERIFIED   rc=2
++```
++负例（`--expect-per-day "2026-12-16=300"`，实际 480）：
++```
++计数校验   : 失败（DAY_DIST_MISMATCH），每日分布不符：2026-12-16 实际 480 / 期望 300（容差 0）
++FAILED 原因: DAY_DIST_MISMATCH
++RESULT: FAILED   rc=1
++```
++
++---
++
++## 五、独立复审
++
++逐条追「报告说无法验证，最终却 PASSED」还有没有活路：
++
++1. `build_final()` 的 `result` 只来自 `verdict()`，没有第二处赋值——`soak_test` 里
++   唯一的覆盖是 `internal_error` 分支，方向是**强制 FAILED**，不会抬高结论。
++2. `verdict()` 里只要 `acct.status != "OK"` 就进 `unverified`；而 `status == "OK"`
++   当且仅当 `dist["verified"]` 为真且 `mismatch` 为空。所以「分布没核」不可能出 PASSED。
++3. 传进来的 `acct` 若是旧式字典（没有 `status`/`core_ok` 键）：
++   `core_ok` 缺失 → 判 `COUNT_FAILED`；`status` 缺失 → 判未验证。**两条都是 fail-closed**。
++4. `save_scan` 为 None → `LOG_SCAN_MISSING`，不给 PASSED。
++5. R4.1 遗留的错误断言（`s11-unverified-not-ok-label` 要求 `ok=True`）已改成断言
++   `ok=False`，并把「核心通过」拆到 `core_ok` 上——不是把断言删掉了事。
++6. 自审新引入的风险：
++   - `verdict()` 新增 `save_scan` 后，老调用方（不传）会永远拿不到 PASSED。这是
++     故意的（没证据 ≠ 没问题），但**会改变现有调用方的行为**，已同步到 F3/F4 用例。
++   - `build.ps1` 的关卡判定多了一档 `PASS-UNVERIFIED`。它不是 PASS，但也不失败，
++     风险是被人忽略——所以汇总行和「未完全验证」提示必须一起看，见下节风险 1。
++
++---
++
++## 六、尚未验证 / 尚未执行
++
++**这一轮没有做，也不该算作做过的事：**
++- **没有跑任何长跑**（8h / 24h 一次都没跑）：三态逻辑只在 0.4 分钟短跑上验证过。
++- **没有做真机安装 / 升级 / 卸载测试**：`installer.iss` 本轮未改动，但也未验证。
++- **没有跑 `installer_probe_test`**（它会真编译一个隔离探针安装包，本轮按约束不构建安装包）。
++- **没有跑完整 `verify.ps1`**。
++- **PASSED 状态只在合成数据上出现过**（见风险 2）。
++- `DATA_FORMAT_ERROR` 在真实 24h 数据上从未触发过——真实 `Store.load()` 会先做
++  `_clean_day()` 净化，异常只可能来自 `soak_test` 直读原始文件的路径。
++- watchdog/launcher 的新映射只做了 `-DryRun` 和读源码断言，**没有真的起一次受管长跑**。
++
++---
++
++## 七、剩余风险
++
++1. **`PASS-UNVERIFIED` 会被当成绿灯**。构建日志里它单独一行、汇总额外计数、
++   还有一行「本次构建不视为完整验证」，但只要有人只看 `unstable`/红绿，就会漏。
++   缓解：三种结论在日志里用不同字符串，且 `TESTS=SUMMARY` 永远同时打 unverified 计数。
++2. **`PASSED` 在实践中几乎不可达**：`error.log` 只在这类情况才产生，一个从头到尾
++   零写盘失败的新跑不会留下日志文件 → `complete=False` → 永远 `UNVERIFIED`。
++   这是严格执行「没日志 ≠ 零失败」的直接后果，**不是 bug，但很别扭**。
++   建议 R4.3 讨论：让 flusher 统计 `store.save()` 的返回值（进程内直接观测），
++   用「每次 save 都返回 True」作为零失败的一手证据，日志扫描降为二手证据。
++   这需要改 `soak_test` 的 flusher，本轮按「只修指定问题」没有动。
++3. **`UNVERIFIED` 的语义还偏粗**：只有「核心通过但有项核不了」一个名字，
++   将来若要区分「只差分布」和「只差日志」，需要再拆 `unverified_items`（字段已有，
++   语义未拆）。
++4. **跨午夜 hourly 归属错位（R4-7）仍在**：`flush_once()` 用 flush 时刻的
++   `store.day()` 合并 PEND，零点前最后一批键记到次日，每跨一次最多 `kps×5` 个键
++   归属错。本轮只在容差里承认它，没有修生产逻辑。
++5. **内存真实增长约 2.2MB/24h 仍未定位**（R4 结论），阈值 1.5MB 未放宽。
++6. **`build.ps1` 的 `PASS-UNVERIFIED` 只覆盖 `soak_test` 一行**：其余 19 套仍是
++   非 0 即失败，这也意味着它们没有「无法验证」这一档——本轮没扩展。
++
++---
++
++## 八、结论
++
++报告与结论的一致性这条线，本轮算是合上了：`ok` 不再身兼两职，三态各有独立名字和
++独立退出码，脏数据不会再让程序哑火退出，日志扫描缺失会真的影响结论。
++
++但**被测对象仍然没有用新尺子量过**——没有一次真长跑，`PASSED` 甚至还没在真实运行
++里出现过。建议下一轮（R4.3）先按风险 2 的方案定 `PASSED` 的可达路径，再跑一次 8 小时。
+\ No newline at end of file
+diff --git a/packaging/build.ps1 b/packaging/build.ps1
+index 0a211de..b7e8dcc 100644
+--- a/packaging/build.ps1
++++ b/packaging/build.ps1
+@@ -250,6 +250,7 @@ $suites = @(
+ )
+ $testFail = @()
+ $testPass = 0
++$testUnverified = @()
+ $testSkipped = $false
+ 
+ if ($DryRun) {
+@@ -296,12 +297,22 @@ if ($SkipTests) {
+             foreach ($line in ($r.Output -split "`r?`n")) { if ($line) { Add-Content -Path $log -Value ("    " + $line) -Encoding utf8 } }
+             if ($r.Error) { foreach ($line in ($r.Error -split "`r?`n")) { if ($line) { Add-Content -Path $log -Value ("  E " + $line) -Encoding utf8 } } }
+             $ok = (-not $r.TimedOut) -and ($r.ExitCode -eq 0) -and ($r.Output -match 'ALL EXPECTED')
+-            $verdict = if ($r.TimedOut) { "TIMEOUT" } elseif ($r.ExitCode -ne 0) { "FAIL" } elseif ($ok) { "PASS" } else { "NO-RESULT" }
++            # R4.2：soak_test 有第三种结论。核心累计通过、但每日分布或日志扫描核不了时，
++            # 它用独立退出码 2 + "RESULT: UNVERIFIED" 退出。这既不是通过，也不该算失败，
++            # 所以单独记 PASS-UNVERIFIED —— 但必须留在日志和汇总里，不许悄悄当 PASS。
++            $unverified = (-not $r.TimedOut) -and ($r.ExitCode -eq 2) -and ($r.Output -match 'RESULT: UNVERIFIED')
++            $verdict = if ($r.TimedOut) { "TIMEOUT" } elseif ($ok) { "PASS" } elseif ($unverified) { "PASS-UNVERIFIED" } elseif ($r.ExitCode -ne 0) { "FAIL" } else { "NO-RESULT" }
+             Log ("TEST {0} rc={1} timedout={2} elapsed={3}s -> {4}" -f $s.Name, $r.ExitCode, $r.TimedOut, $r.ElapsedSeconds, $verdict)
+-            if ($ok) { $testPass++ } else { $testFail += [pscustomobject]@{ Name = $s.Name; Rc = $r.ExitCode; TimedOut = $r.TimedOut; Verdict = $verdict } }
++            if ($ok) { $testPass++ }
++            elseif ($unverified) { $testUnverified += [pscustomobject]@{ Name = $s.Name } }
++            else { $testFail += [pscustomobject]@{ Name = $s.Name; Rc = $r.ExitCode; TimedOut = $r.TimedOut; Verdict = $verdict } }
+         }
+     } finally { Pop-Location }
+-    Log ("TESTS=SUMMARY pass={0} fail={1} skipped=False" -f $testPass, $testFail.Count)
++    Log ("TESTS=SUMMARY pass={0} unverified={1} fail={2} skipped=False" -f $testPass, $testUnverified.Count, $testFail.Count)
++    if ($testUnverified.Count -gt 0) {
++        $names = ($testUnverified | ForEach-Object { $_.Name }) -join ", "
++        Log ("!! 未完全验证的关卡：" + $names + " —— 核心指标通过，但有可核项缺失（每日分布/日志扫描），本次构建不视为完整验证")
++    }
+     if ($testFail.Count -gt 0) {
+         $names = ($testFail | ForEach-Object { "{0}({1})" -f $_.Name, $_.Verdict }) -join ", "
+         throw ("测试未通过，停止打包：" + $names)
+diff --git a/tests/soak_atomic.py b/tests/soak_atomic.py
+index 3f325bc..e166a5b 100644
+--- a/tests/soak_atomic.py
++++ b/tests/soak_atomic.py
+@@ -11,6 +11,11 @@
+ import json
+ import os
+ 
++# 单独留一个可替换的 open：测试要独立制造「打开临时文件就失败」这一路，
++# 又不想去 patch builtins.open（那是全局副作用，会污染同一进程里别的测试）。
++_open = open
++_replace = os.replace    # 同上，测试要单独让「替换」这一步失败
++
+ 
+ def atomic_json(path, obj, fsync=True):
+     """把 obj 原子写到 path。成功 True，失败 False（失败会尽力清理 .tmp）。"""
+@@ -22,12 +27,12 @@ def atomic_json(path, obj, fsync=True):
+         d = os.path.dirname(path)
+         if d:
+             os.makedirs(d, exist_ok=True)
+-        with open(tmp, "w", encoding="utf-8") as f:
++        with _open(tmp, "w", encoding="utf-8") as f:
+             json.dump(obj, f, ensure_ascii=False, indent=2)
+             f.flush()
+             if fsync:
+                 os.fsync(f.fileno())
+-        os.replace(tmp, path)
++        _replace(tmp, path)
+         ok = True
+     except Exception:
+         ok = False
+diff --git a/tests/soak_atomic_test.py b/tests/soak_atomic_test.py
+index f0286a5..e7f6cfe 100644
+--- a/tests/soak_atomic_test.py
++++ b/tests/soak_atomic_test.py
+@@ -1,13 +1,20 @@
+ # -*- coding: utf-8 -*-
+ """_atomic_json（tests/soak_atomic.py）的真实故障测试。
+ 
+-不打桩模拟"成功路径"，而是每一步都真的让它失败一次：
+-  - 建目录 / 打开临时文件失败
+-  - flush / fsync 失败
+-  - os.replace 失败（目标被占用，Windows 上真实会发生）
+-  - 序列化失败（obj 里塞不可序列化对象）
++不打桩假装"成功路径"，而是每一步都真的让它失败一次：
++  A3 打开/写临时文件失败（临时位置被非空目录占住）
++  A4 flush 失败（注入：写进去是真写，flush 才抛）
++  A5 fsync 失败（注入 os.fsync）
++  A6 replace 失败（注入，平台无关）
++  A7 replace 失败（Windows 上真实共享冲突，**平台相关**，见该段说明）
++  A8 序列化失败（obj 里塞不可序列化对象）
++  A9 打开临时文件失败（注入 _open 抛 PermissionError）
+ 每种失败都必须：返回 False、**原有目标文件一个字节都没变**、临时文件不残留。
+ 
++平台说明（不要当成通用结论）：
++  A7 依赖 Windows 的「文件被占用时 os.replace 失败」这一行为；在允许替换已打开文件的
++  平台上它会不成立。所以另设 A6 用注入方式覆盖 replace 失败，A6 与平台无关。
++
+ 全部使用本次自建临时目录 + 合成数据，不碰真实用户目录。
+ 跑法：python tests/soak_atomic_test.py
+ """
+@@ -19,6 +26,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ sys.path.insert(0, ROOT)
+ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ import _tmpdir  # noqa: E402
++import soak_atomic as sa  # noqa: E402
+ from soak_atomic import atomic_json  # noqa: E402
+ 
+ TMP = _tmpdir.make("tc_atomic")
+@@ -39,6 +47,11 @@ def read(path):
+         return f.read()
+ 
+ 
++def raw(path):
++    with open(path, "rb") as f:
++        return f.read()
++
++
+ OLD = {"days": {"2026-12-15": {"keys": 1}}, "note": "旧内容"}
+ NEW = {"days": {"2026-12-16": {"keys": 2}}, "note": "新内容 中文"}
+ 
+@@ -53,6 +66,14 @@ def fresh(name="t.json", seed=True):
+     return p
+ 
+ 
++def three(name, p, before_bytes, prefix):
++    """失败用例统一的三条断言：返回 False / 原文件字节不变 / 无 .tmp 残留。"""
++    check(prefix + "-return-false", name is False, str(name))
++    check(prefix + "-bytes-intact", raw(p) == before_bytes,
++          "原文件被改动了：%r" % raw(p)[:60])
++    check(prefix + "-no-tmp-left", not os.path.exists(p + ".tmp"), "残留 " + p + ".tmp")
++
++
+ print("== A1 成功写入 + 读回 ==")
+ p = fresh()
+ ok = atomic_json(p, NEW)
+@@ -82,37 +103,100 @@ check("a3-junk-kept", os.path.exists(os.path.join(p + ".tmp", "junk.bin")),
+ os.remove(os.path.join(p + ".tmp", "junk.bin"))
+ os.rmdir(p + ".tmp")
+ 
+-print("== A4 flush / fsync 失败 ==")
++print("== A4 flush 失败（独立覆盖，注入在 with 内的 flush）==")
+ p = fresh("t4.json")
++before = raw(p)
++_real_open = sa._open
++
++
++class FlushBoom(object):
++    """代理真文件：写是真的写进 .tmp，只有 flush 抛。"""
++
++    def __init__(self, f):
++        self._f = f
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, *a):
++        self._f.close()
++        return False
++
++    def write(self, s):
++        return self._f.write(s)
++
++    def flush(self):
++        raise OSError(28, "模拟 flush 失败（磁盘满）")
++
++    def fileno(self):
++        return self._f.fileno()
++
++
++def _open_flush_boom(*a, **kw):
++    return FlushBoom(_real_open(*a, **kw))
++
++
++sa._open = _open_flush_boom
++try:
++    ok = atomic_json(p, NEW)
++finally:
++    sa._open = _real_open
++three(ok, p, before, "a4-flush")
++check("a4-open-restored", sa._open is _real_open, "注入没恢复，后续测试会被污染")
++
++print("== A5 fsync 失败（独立覆盖）==")
++p = fresh("t5.json")
++before = raw(p)
+ real_fsync = os.fsync
+ 
+ 
+-def boom(fd):
++def _fsync_boom(fd):
+     raise OSError(5, "模拟 fsync 失败")
+ 
+ 
+-os.fsync = boom
++os.fsync = _fsync_boom
+ try:
+     ok = atomic_json(p, NEW)
+ finally:
+     os.fsync = real_fsync
+-check("a4-return-false", ok is False, str(ok))
+-check("a4-target-intact", json.loads(read(p)) == OLD, read(p)[:80])
+-check("a4-no-tmp-left", not os.path.exists(p + ".tmp"), "失败后临时文件残留")
++three(ok, p, before, "a5-fsync")
++check("a5-fsync-restored", os.fsync is real_fsync, "注入没恢复")
+ 
+-print("== A5 os.replace 失败（目标被占用，真实共享冲突）==")
+-p = fresh("t5.json")
++print("== A6 replace 失败（注入，平台无关）==")
++p = fresh("t6.json")
++before = raw(p)
++real_replace = sa._replace
++
++
++def _replace_boom(src, dst):
++    raise OSError(17, "模拟 os.replace 失败")
++
++
++sa._replace = _replace_boom
++try:
++    ok = atomic_json(p, NEW)
++finally:
++    sa._replace = real_replace
++three(ok, p, before, "a6-replace")
++check("a6-replace-restored", sa._replace is real_replace, "注入没恢复")
++
++print("== A7 replace 失败（Windows 真实共享冲突，平台相关）==")
++p = fresh("t7.json")
++before = raw(p)
+ held = open(p, "r", encoding="utf-8")
+ try:
+     ok = atomic_json(p, NEW)
+ finally:
+     held.close()
+-check("a5-return-false", ok is False, str(ok))
+-check("a5-target-intact", json.loads(read(p)) == OLD, read(p)[:80])
+-check("a5-no-tmp-left", not os.path.exists(p + ".tmp"), "失败后临时文件残留")
++three(ok, p, before, "a7-win-share")
++if not sys.platform.startswith("win"):
++    # 非 Windows 上这条可能不成立，明确说出来，不要当成通用结论
++    print("   注意：A7 依赖 Windows 共享冲突行为，本机平台 %s 不属于该范围"
++          % sys.platform)
+ 
+-print("== A6 序列化失败（对象不可 JSON 化）==")
+-p = fresh("t6.json")
++print("== A8 序列化失败（对象不可 JSON 化）==")
++p = fresh("t8.json")
++before = raw(p)
+ 
+ 
+ class Weird(object):
+@@ -120,18 +204,33 @@ class Weird(object):
+ 
+ 
+ ok = atomic_json(p, {"bad": Weird()})
+-check("a6-return-false", ok is False, str(ok))
+-check("a6-target-intact", json.loads(read(p)) == OLD, read(p)[:80])
+-check("a6-no-tmp-left", not os.path.exists(p + ".tmp"), "失败后临时文件残留")
++three(ok, p, before, "a8-serialize")
+ 
+-print("== A7 空路径 ==")
+-check("a7-empty-path", atomic_json("", NEW) is False, "空路径居然写成功了")
++print("== A9 打开临时文件就失败（注入 _open）==")
++p = fresh("t9.json")
++before = raw(p)
+ 
+-print("== A8 失败之后还能正常写入（不残留坏状态）==")
+-p = fresh("t8.json")
++
++def _open_denied(*a, **kw):
++    raise PermissionError(13, "模拟没有写权限")
++
++
++sa._open = _open_denied
++try:
++    ok = atomic_json(p, NEW)
++finally:
++    sa._open = _real_open
++three(ok, p, before, "a9-open-denied")
++
++print("== A10 空路径 ==")
++check("a10-empty-path", atomic_json("", NEW) is False, "空路径居然写成功了")
++
++print("== A11 失败之后还能正常写入（不残留坏状态）==")
++p = fresh("t11.json")
+ atomic_json(p, {"bad": Weird()})
+ ok = atomic_json(p, NEW)
+-check("a8-recover", ok is True and json.loads(read(p)) == NEW, read(p)[:80])
++check("a11-recover", ok is True and json.loads(read(p)) == NEW, read(p)[:80])
++check("a11-no-tmp-left", not os.path.exists(p + ".tmp"), "残留 " + p + ".tmp")
+ 
+ print("\n== 汇总 ==")
+ print("PASS %d / FAIL %d" % (PASSED[0], len(FAILED)))
+diff --git a/tests/soak_finalize.py b/tests/soak_finalize.py
+index 5741fab..40e6f5b 100644
+--- a/tests/soak_finalize.py
++++ b/tests/soak_finalize.py
+@@ -43,31 +43,64 @@ def drain(threads, default_timeout=5.0):
+     return {"ok": not alive, "alive": alive, "waited": waited, "detail": detail}
+ 
+ 
+-def verdict(drain_res, acct=None, mem=None, flush_error=""):
+-    """汇总收尾结论。任何一项异常都不许判通过。
++def verdict(drain_res, acct=None, mem=None, flush_error="", save_scan=None):
++    """汇总收尾结论。任何一项异常都不许判通过，任何一项核不了也不许判通过。
+ 
+-    返回 {"ok": bool, "reasons": [..]}，reasons 首个就是主因。
++    返回 {"ok", "result", "reasons", "unverified"}
++      result = "PASSED"    全部核验通过（三层计数 + 内存 + 线程 + 日志扫描完整且零失败）
++      result = "UNVERIFIED" 核心账目通过，但有东西核不了（每日分布 / 日志扫描）
++                            —— 明确不是通过，用不同名字，别和 PASSED 混
++      result = "FAILED"    明确失败，看 reasons 首位
++      ok 只等于 (result == "PASSED")，它不再兼任「差不多通过」。
+     """
+     reasons = []
++    unverified = []
++
+     if not drain_res or not drain_res.get("ok"):
+         reasons.append("THREAD_STUCK")
+     if flush_error:
+         reasons.append("FINAL_FLUSH_FAILED")
++
+     if acct is None:
+-        reasons.append("NO_ACCOUNT")     # 没账目就不许判过
+-    elif not acct.get("ok"):
++        reasons.append("NO_ACCOUNT")        # 没账目就不许判过
++    elif not acct.get("core_ok"):
+         reasons.append(acct.get("reason") or "COUNT_FAILED")
++    elif acct.get("status") != "OK":
++        # 核心对得上，但例如没给每日期望 → 每日分布无法验证
++        unverified.append("DIST_UNVERIFIED")
++
+     if mem is None:
+         reasons.append("NO_MEMORY_STATS")
+     elif not mem.get("ok"):
+         reasons.append("MEMORY_DRIFT")
+-    return {"ok": not reasons, "reasons": reasons}
++
++    # 日志扫描：不完整 ≠ 零失败；确认有失败 ≠ 没事
++    if not save_scan:
++        unverified.append("LOG_SCAN_MISSING")
++    elif not save_scan.get("complete"):
++        unverified.append("LOG_SCAN_INCOMPLETE")
++    elif int(save_scan.get("count") or 0) > 0:
++        reasons.append("WRITE_FAILURES")
++
++    if reasons:
++        result = "FAILED"
++    elif unverified:
++        result = "UNVERIFIED"
++    else:
++        result = "PASSED"
++    return {"ok": result == "PASSED", "result": result,
++            "reasons": reasons, "unverified": unverified}
+ 
+ 
+ def build_final(base, drain_res, acct, mem, flush_n=0, flush_error="",
+                 save_scan=None):
+-    """组装 final JSON。result 只在总数都对、线程都退、内存过关时才是 PASSED。"""
+-    v = verdict(drain_res, acct, mem, flush_error)
++    """组装 final JSON。
++
++    result 只由 verdict() 给，不在这里自己拼；顺手把「哪一项没核」写成字段，
++    免得读报告的人只看 result 就以为是全绿。
++    """
++    v = verdict(drain_res, acct, mem, flush_error, save_scan)
++    scan_complete = bool(save_scan.get("complete")) if save_scan else False
+     out = dict(base or {})
+     out.update({
+         "sent": acct.get("sent") if acct else None,
+@@ -79,17 +112,25 @@ def build_final(base, drain_res, acct, mem, flush_n=0, flush_error="",
+         "per_day": acct.get("per_day") if acct else None,
+         "tolerance": acct.get("tolerance") if acct else None,
+         "reason": (acct.get("reason") if acct else None),
++        "status": (acct.get("status") if acct else None),
+         "detail": (acct.get("detail") if acct else ""),
+-        "ok_count": bool(acct.get("ok")) if acct else False,
++        "ok_count": bool(acct.get("core_ok")) if acct else False,
++        "ok": bool(acct.get("ok")) if acct else False,
+         "dist_verified": bool(acct.get("dist_verified")) if acct else False,
+         "dist": (acct.get("dist") if acct else None),
++        "anomalies": (acct.get("anomalies") if acct else None),
+         "ok_mem": bool(mem.get("ok")) if mem else False,
+         "mem": mem,
+         "threads": drain_res,
+         "final_flush_keys": flush_n,
+         "final_flush_error": flush_error,
+         "save_scan": save_scan,
++        "log_scan_complete": scan_complete,
++        "log_scan_count": (int(save_scan.get("count") or 0) if save_scan else None),
++        "log_scan_verified": scan_complete and bool(save_scan),
+         "fail_reasons": v["reasons"],
+-        "result": "PASSED" if v["ok"] else "FAILED",
++        "unverified_items": v["unverified"],
++        "verified": v["result"] == "PASSED",
++        "result": v["result"],
+     })
+     return out
+\ No newline at end of file
+diff --git a/tests/soak_finalize_test.py b/tests/soak_finalize_test.py
+index 931a927..437a6cd 100644
+--- a/tests/soak_finalize_test.py
++++ b/tests/soak_finalize_test.py
+@@ -83,71 +83,136 @@ acct_ok = sm.account(100, 100, {"2026-12-16": day(100, eqb(100))},
+ acct_lag = sm.account(100, 100, {"2026-12-16": day(90, eqb(90))},
+                       kps=10, flush_sec=5, expect_days=["2026-12-16"],
+                       expect_per_day={"2026-12-16": 90})
++# 核心累计全对、但没给每日期望 → 每日分布无法验证（R4.2 的第三种状态）
++acct_unverified = sm.account(100, 100, {"2026-12-16": day(100, eqb(100))},
++                             kps=10, flush_sec=5, expect_days=["2026-12-16"])
+ mem_ok = sm.memory_stats([(i * 30.0, 11.0) for i in range(20)], 1.5)
+ mem_bad = sm.memory_stats([(i * 30.0, 11.0 + 3.0 * i / 19.0) for i in range(20)], 1.5)
+ d_ok = {"ok": True, "alive": [], "waited": {}, "detail": "ok"}
+ d_bad = {"ok": False, "alive": ["flusher"], "waited": {}, "detail": "stuck"}
+ 
++# 日志扫描结果（R4.2：它必须进结论，不能只打印）
++SCAN_ZERO = {"count": 0, "dups": 0, "files": {}, "complete": True,
++             "note": "已读全当前日志与轮转日志"}
++SCAN_INCOMPLETE = {"count": 0, "dups": 0, "files": {}, "complete": False,
++                   "note": "日志文件都不存在（本次没产生日志，也就无法确认「零失败」）"}
++SCAN_TWO = {"count": 2, "dups": 0, "files": {}, "complete": True,
++            "note": "已读全当前日志与轮转日志"}
++
+ check("f3-acct-ok", acct_ok["ok"] is True and acct_ok["dist_verified"] is True,
+       acct_ok["detail"])
+ check("f3-acct-lag", acct_lag["reason"] == "STORAGE_LAG", acct_lag["reason"])
+ check("f3-mem-ok", mem_ok["ok"] is True, mem_ok["detail"])
+ check("f3-mem-bad", mem_bad["ok"] is False, mem_bad["detail"])
+ 
+-v = sf.verdict(d_ok, acct_ok, mem_ok)
++v = sf.verdict(d_ok, acct_ok, mem_ok, save_scan=SCAN_ZERO)
+ check("f3-pass", v["ok"] is True and v["reasons"] == [], str(v))
+-v = sf.verdict(d_bad, acct_ok, mem_ok)
++v = sf.verdict(d_bad, acct_ok, mem_ok, save_scan=SCAN_ZERO)
+ check("f3-stuck", v["ok"] is False and v["reasons"][0] == "THREAD_STUCK", str(v))
+-v = sf.verdict(d_ok, acct_ok, mem_ok, flush_error="PermissionError: x")
++v = sf.verdict(d_ok, acct_ok, mem_ok, flush_error="PermissionError: x",
++               save_scan=SCAN_ZERO)
+ check("f3-flush-error", "FINAL_FLUSH_FAILED" in v["reasons"], str(v))
+-v = sf.verdict(d_ok, acct_lag, mem_ok)
++v = sf.verdict(d_ok, acct_lag, mem_ok, save_scan=SCAN_ZERO)
+ check("f3-count-lag", "STORAGE_LAG" in v["reasons"], str(v))
+-v = sf.verdict(d_ok, acct_ok, mem_bad)
++v = sf.verdict(d_ok, acct_ok, mem_bad, save_scan=SCAN_ZERO)
+ check("f3-mem-drift", "MEMORY_DRIFT" in v["reasons"], str(v))
+-v = sf.verdict(d_ok, None, mem_ok)
++v = sf.verdict(d_ok, None, mem_ok, save_scan=SCAN_ZERO)
+ check("f3-missing-acct", v["ok"] is False, "没有账目也判过了")
+ 
+ print("== F4 build_final 生成的报告 ==")
+ base = {"run_id": "t", "kps": 10.0}
+-r = sf.build_final(base, d_ok, acct_ok, mem_ok)
++r = sf.build_final(base, d_ok, acct_ok, mem_ok, save_scan=SCAN_ZERO)
+ check("f4-passed", r["result"] == "PASSED", r["result"])
++check("f4-verified", r["verified"] is True and r["unverified_items"] == [],
++      str(r["unverified_items"]))
+ check("f4-fields", r["total"] == 100 and r["total_kind"] == "cumulative_all_days",
+       str(r.get("total")))
+ check("f4-dist-flag", r["dist_verified"] is True, str(r["dist_verified"]))
+ 
+-r = sf.build_final(base, d_bad, acct_ok, mem_ok)
++r = sf.build_final(base, d_bad, acct_ok, mem_ok, save_scan=SCAN_ZERO)
+ check("f4-stuck-not-passed", r["result"] == "FAILED", r["result"])
+ check("f4-stuck-reason", r["fail_reasons"][0] == "THREAD_STUCK", str(r["fail_reasons"]))
+ 
+ # 报告生成时数据还没写完：内存有 100、磁盘只有 90
+-r = sf.build_final(base, d_ok, acct_lag, mem_ok)
++r = sf.build_final(base, d_ok, acct_lag, mem_ok, save_scan=SCAN_ZERO)
+ check("f4-partial-not-passed", r["result"] == "FAILED", r["result"])
+ check("f4-partial-reason", r["reason"] == "STORAGE_LAG", str(r.get("reason")))
+ check("f4-partial-okcount-false", r["ok_count"] is False, str(r["ok_count"]))
+ 
+ # 最终 flush 失败：即便账目侥幸对得上，也不许 PASSED
+ acct_zero = sm.account(0, 0, {}, kps=10, flush_sec=5, expect_days=["2026-12-16"])
+-r = sf.build_final(base, d_ok, acct_zero, mem_ok, flush_error="OSError: x")
++r = sf.build_final(base, d_ok, acct_zero, mem_ok, flush_error="OSError: x",
++                   save_scan=SCAN_ZERO)
+ check("f4-flush-error-not-passed", r["result"] == "FAILED", r["result"])
+ check("f4-flush-error-kept", r["final_flush_error"] == "OSError: x",
+       str(r["final_flush_error"]))
+ 
+-print("== F5 soak_test 收尾顺序（静态断言，不等于运行验证）==")
++print("== F5 日志扫描完整性进入最终结论（R4.2）==")
++v = sf.verdict(d_ok, acct_ok, mem_ok, save_scan=SCAN_INCOMPLETE)
++check("f5-incomplete-not-passed", v["ok"] is False, "日志没读全也判过了")
++check("f5-incomplete-result", v["result"] == "UNVERIFIED", v["result"])
++check("f5-incomplete-named", "LOG_SCAN_INCOMPLETE" in v["unverified"], str(v))
++check("f5-incomplete-no-fail", v["reasons"] == [],
++      "证据不完整不等于确认有失败：%s" % v["reasons"])
++
++v = sf.verdict(d_ok, acct_ok, mem_ok, save_scan=None)
++check("f5-missing-scan-not-passed", v["ok"] is False, "没扫日志也判过了")
++check("f5-missing-scan-named", "LOG_SCAN_MISSING" in v["unverified"], str(v))
++
++v = sf.verdict(d_ok, acct_ok, mem_ok, save_scan=SCAN_TWO)
++check("f5-confirmed-failures", v["result"] == "FAILED" and
++      "WRITE_FAILURES" in v["reasons"], str(v))
++
++r = sf.build_final(base, d_ok, acct_ok, mem_ok, save_scan=SCAN_INCOMPLETE)
++check("f5-final-fields", r["log_scan_complete"] is False and
++      r["log_scan_verified"] is False, str(r.get("log_scan_complete")))
++check("f5-final-unverified", r["result"] == "UNVERIFIED" and r["verified"] is False,
++      r["result"])
++
++print("== F6 三种最终状态互不混淆 ==")
++STATE = [
++    ("passed", sf.build_final(base, d_ok, acct_ok, mem_ok, save_scan=SCAN_ZERO),
++     "PASSED", True),
++    ("unverified", sf.build_final(base, d_ok, acct_unverified, mem_ok,
++                                  save_scan=SCAN_ZERO), "UNVERIFIED", False),
++    ("failed", sf.build_final(base, d_ok, acct_ok, mem_bad, save_scan=SCAN_ZERO),
++     "FAILED", False),
++]
++for tag, rep, want, ver in STATE:
++    check("f6-result-" + tag, rep["result"] == want, rep["result"])
++    check("f6-verified-" + tag, rep["verified"] is ver, str(rep["verified"]))
++    # result/verified/fail_reasons/unverified_items 必须互相自洽
++    okv = (rep["result"] == "PASSED")
++    check("f6-consistent-" + tag,
++          rep["verified"] == okv and bool(rep["fail_reasons"]) == (rep["result"] == "FAILED")
++          and (rep["result"] != "UNVERIFIED" or bool(rep["unverified_items"])),
++          "%s / %s / %s / %s" % (rep["result"], rep["verified"],
++                                 rep["fail_reasons"], rep["unverified_items"]))
++# 未验证态不能叫 PASSED，也不能有 ok=True 的分项
++rep = STATE[1][1]
++check("f6-unverified-not-passed-name", "PASSED" not in rep["result"], rep["result"])
++check("f6-unverified-items", "DIST_UNVERIFIED" in rep["unverified_items"],
++      str(rep["unverified_items"]))
++check("f6-unverified-ok-count", rep["ok_count"] is True and rep["ok"] is False,
++      "核心通过（ok_count）与完整通过（ok）必须分开：%s/%s"
++      % (rep["ok_count"], rep["ok"]))
++
++print("== F7 soak_test 收尾顺序（静态断言，不等于运行验证）==")
+ src = open(os.path.join(ROOT, "tests", "soak_test.py"), encoding="utf-8").read()
+-check("f5-uses-drain", "soak_finalize.drain(" in src, "没接 drain")
+-check("f5-no-bare-join", "th_p.join(timeout=5)" not in src, "旧的无确认 join 还在")
++check("f7-uses-drain", "soak_finalize.drain(" in src, "没接 drain")
++check("f7-no-bare-join", "th_p.join(timeout=5)" not in src, "旧的无确认 join 还在")
+ i_drain = src.find("drain_res = soak_finalize.drain(")
+ i_guard = src.find('if drain_res["ok"]:')
+ i_flush = src.find("n, _ = tc.flush_once(store)", i_guard if i_guard > 0 else 0)
+-check("f5-guard-before-flush", 0 < i_drain < i_guard < i_flush,
++check("f7-guard-before-flush", 0 < i_drain < i_guard < i_flush,
+       "%s/%s/%s" % (i_drain, i_guard, i_flush))
+-check("f5-flush-once-twice", src.count("tc.flush_once(store)") == 2,
++check("f7-flush-once-twice", src.count("tc.flush_once(store)") == 2,
+       "flush_once 实际调用 %d 次" % src.count("tc.flush_once(store)"))
+-check("f5-verdict-used", "soak_finalize.verdict(" in src, "报告没走统一判定")
+-check("f5-no-self-passed", '"result": "PASSED" if' not in src, "还有自拼 PASSED 的写法")
++check("f7-verdict-used", "soak_finalize.verdict(" in src, "报告没走统一判定")
++check("f7-no-self-passed", '"result": "PASSED" if' not in src, "还有自拼 PASSED 的写法")
+ # 低 kps 时 producer 的间隔可长达 10 秒，必须能被 stop 立刻唤醒，
+ # 否则 join 超时会把正常退出误报成 THREAD_STUCK（R4.1 修过这个）
+-check("f5-producer-stop-wait", "if stop.wait(gap):" in src,
++check("f7-producer-stop-wait", "if stop.wait(gap):" in src,
+       "producer 还在用 time.sleep，低 kps 会误报卡住")
+ 
+ print("\n== 汇总 ==")
+diff --git a/tests/soak_metrics.py b/tests/soak_metrics.py
+index 59c07b6..d446ee4 100644
+--- a/tests/soak_metrics.py
++++ b/tests/soak_metrics.py
+@@ -20,24 +20,36 @@
+   DUPLICATE_COUNT      磁盘合计 > 落盘累计数（重复计数）
+   DAY_MISMATCH         日期桶集合不符，或运行区间里的某天有桶但为 0
+   BUCKET_INCONSISTENT  某天桶的 keys 与它自己的 hourly 之和对不上（数据自相矛盾）
++  DATA_FORMAT_ERROR    统计文件里有解析不了的字段（keys 是字符串/布尔/负数/对象、
++                       日期桶不是对象、hourly 不是 24 格……），账目本身不可信
+   DAY_DIST_MISMATCH    合计与桶集合都对，但某天计数超出容差（分布不对）
+-  OK                   全部通过
++  OK                   全部通过（三层都核过）
+   OK_UNVERIFIED_DIST   累计对得上，但调用方没给每日期望，**每日分布无法验证**
+                        （明确标记，绝不当作「分布也没问题」）
++
++R4.2 澄清 ok 的含义（此前 ok=True 却 status=OK_UNVERIFIED_DIST，读报告的人会误以为
++「每日分布也通过了」）：
++  status == "OK"                  → ok=True   core_ok=True   verified=True
++  status == "OK_UNVERIFIED_DIST"  → ok=False  core_ok=True   verified=False
++  其他（失败）                     → ok=False  core_ok=False  verified=False
++即 ok 只代表「完整通过」，不再兼任「核心账目通过」；后者看 core_ok。
+ """
+ 
+ import os
+ import re
+ 
+-REASONS = ("OK", "OK_UNVERIFIED_DIST", "LOST_IN_FLUSH", "STORAGE_LAG",
+-           "DUPLICATE_COUNT", "DAY_MISMATCH", "BUCKET_INCONSISTENT",
+-           "DAY_DIST_MISMATCH")
++REASONS = ("OK", "OK_UNVERIFIED_DIST", "DATA_FORMAT_ERROR", "LOST_IN_FLUSH",
++           "STORAGE_LAG", "DUPLICATE_COUNT", "DAY_MISMATCH",
++           "BUCKET_INCONSISTENT", "DAY_DIST_MISMATCH")
+ 
+ 
+ def day_keys(days):
+     """把 {date: {"keys": n, ...}} 洗成 {date: n}，脏数据按 0 计。
+ 
+     只认 keys 为非负整数；其他一律 0，避免把 "12" 这种字符串算成 12 又算成 0。
++    注意：这里「按 0 计」是为了让求和不出错，不是认账。哪些字段是脏的由
++    data_anomalies() 单独报出来，account() 见到异常直接判 DATA_FORMAT_ERROR，
++    不会因为这里的宽容而把坏数据洗成通过。
+     """
+     out = {}
+     if not isinstance(days, dict):
+@@ -75,11 +87,73 @@ def today_bucket(days):
+     return k, ks[k]
+ 
+ 
++def _is_plain_int(x):
++    """非 bool 的 int。bool 是 int 的子类，True 会被算成 1，这里必须排除。"""
++    return isinstance(x, int) and not isinstance(x, bool)
++
++
++def data_anomalies(days):
++    """找出统计文件里**解析不了**的字段（R4.2）。
++
++    为什么单独一层：R4.1 的 day_keys() 遇到脏字段是静默按 0 计，于是
++    `{"keys": "abc"}` 和 `{"keys": 0}` 在账目上完全一样——数据坏了却说不出来。
++    这里把「坏」和「零」分开报，account() 直接判 DATA_FORMAT_ERROR。
++
++    只报确实不符合 stats.json 约定的东西（对照 typecount.new_day() / _clean_day()）：
++      days 不是对象 / 日期键不是 YYYY-MM-DD / 日期桶不是对象 / 缺 keys /
++      keys 是布尔或非整数或负数 / hourly 存在但不是 24 格非负整数
++    days 缺失或为 None 视作空账（没跑过就是这样），不算格式错误。
++    """
++    out = []
++    if days is None:
++        return out
++    if not isinstance(days, dict):
++        return [{"date": "", "field": "days", "got": type(days).__name__,
++                 "why": "days 不是对象"}]
++    for k, v in days.items():
++        if not isinstance(k, str) or len(k) != 10 or k[4] != "-" or k[7] != "-":
++            out.append({"date": repr(k)[:32], "field": "date_key",
++                        "got": type(k).__name__, "why": "日期键不是 YYYY-MM-DD"})
++            continue
++        if not isinstance(v, dict):
++            out.append({"date": k, "field": "bucket", "got": type(v).__name__,
++                        "why": "日期桶不是对象"})
++            continue
++        if "keys" not in v:
++            out.append({"date": k, "field": "keys", "got": "缺失",
++                        "why": "桶里没有 keys 字段"})
++        else:
++            raw = v["keys"]
++            if isinstance(raw, bool):
++                out.append({"date": k, "field": "keys", "got": "bool",
++                            "why": "keys 是布尔值"})
++            elif not isinstance(raw, int):
++                out.append({"date": k, "field": "keys",
++                            "got": type(raw).__name__,
++                            "why": "keys 不是整数"})
++            elif raw < 0:
++                out.append({"date": k, "field": "keys", "got": str(raw),
++                            "why": "keys 是负数"})
++        if "hourly" in v:
++            h = v["hourly"]
++            if not isinstance(h, list) or len(h) != 24:
++                out.append({"date": k, "field": "hourly",
++                            "got": type(h).__name__,
++                            "why": "hourly 不是 24 格数组"})
++            elif not all(_is_plain_int(x) and x >= 0 for x in h):
++                out.append({"date": k, "field": "hourly", "got": "含非法元素",
++                            "why": "hourly 里有非非负整数"})
++    return out
++
++
+ def bucket_inconsistency(days):
+     """找出「桶内自相矛盾」的日期：keys 与 hourly 之和不等。
+ 
+     这一层不需要外部期望值就能验证，所以即使调用方没给每日期望，也必须跑。
+-    没有 hourly 字段（或格式不对）的日子不算矛盾——那属于「无法验证」，不诬告。
++    没有 hourly 字段（或格式不对）的日子不算矛盾——那属于「无法验证」，不诬告；
++    但 keys 自己解析不了也不算「相等」，同样跳过，交给 data_anomalies() 报格式错误。
++    (R4.2：旧实现直接 int(v.get("keys"))，keys="abc" 会抛 ValueError 逃出去，
++     让整个验收程序崩掉、连报告都没有。)
+     """
+     bad = []
+     if not isinstance(days, dict):
+@@ -90,12 +164,12 @@ def bucket_inconsistency(days):
+         h = v.get("hourly")
+         if not isinstance(h, list) or len(h) != 24:
+             continue
+-        try:
+-            s = sum(int(x) for x in h
+-                    if isinstance(x, int) and not isinstance(x, bool))
+-        except Exception:
++        if not all(_is_plain_int(x) and x >= 0 for x in h):
++            continue
++        raw = v.get("keys")
++        if not _is_plain_int(raw):
+             continue
+-        if s != int(v.get("keys", 0) or 0):
++        if sum(h) != raw:
+             bad.append(k)
+     return sorted(bad)
+ 
+@@ -125,32 +199,48 @@ def check_distribution(per_day, expect_days, expect_per_day=None, edge_tol=0):
+       - 中间整天零容差：一整天都没跨午夜，没有任何理由偏；
+       - 单日运行零容差；
+       - 没给 expect_per_day 就**不判**，返回 verified=False 并写明原因，
+-        绝不默认通过。
++        绝不默认通过；
++      - 给了但**没覆盖运行区间的每一天**（每日期望不完整）同样不判，返回
++        verified=False；缺的那几天无法核对，不能拿「没给期望」当「零偏差」。
+     """
+-    res = {"verified": False, "mismatch": [], "note": ""}
++    res = {"verified": False, "mismatch": [], "note": "", "missing_expect": []}
+     if not isinstance(per_day, dict):
+         per_day = {}
+     if not expect_days:
+         res["note"] = "没有运行区间（expect_days 为空），每日分布无法验证"
+         return res
+-    if not expect_per_day:
++    if not expect_per_day or not isinstance(expect_per_day, dict):
+         res["note"] = ("未提供每日期望计数（expect_per_day），只能核到"
+                        "「桶是否齐、合计是否对、桶内是否自洽」，每日分布本身无法验证")
+         return res
+ 
+     days = sorted(expect_days)
++    missing = [d for d in days if d not in expect_per_day]
++    if missing:
++        res["missing_expect"] = missing
++        res["note"] = ("每日期望不完整：%s 没有期望值，这几天的分布无法核对"
++                       "（不按 0 处理，也不当作通过）" % ", ".join(missing[:6]))
++        return res
++
+     multi = len(days) > 1
+     edges = {days[0], days[-1]} if multi else set()
+     for d in sorted(set(days) | set(per_day)):
+-        got = int(per_day.get(d, 0))
+-        want_raw = expect_per_day.get(d, None)
+-        want = 0 if want_raw is None else int(want_raw)
++        try:
++            got = int(per_day.get(d, 0))
++        except Exception:
++            got = 0
+         if d not in expect_per_day:
+-            tol = 0                      # 运行区间之外的桶，一天都不该有
+-        elif multi and d in edges:
+-            tol = int(edge_tol)
++            want, tol = 0, 0        # 运行区间之外的桶，一天都不该有
+         else:
+-            tol = 0
++            try:
++                want = int(expect_per_day[d])
++            except Exception:
++                # 期望值是脏的：这一天的分布同样无法验证，不许当 0
++                res["missing_expect"] = [d]
++                res["note"] = "每日期望里 %s 的值无法解析，这一天的分布无法核对" % d
++                res["mismatch"] = []
++                return res
++            tol = int(edge_tol) if (multi and d in edges) else 0
+         if abs(got - want) > tol:
+             res["mismatch"].append({"date": d, "got": got, "want": want, "tol": tol})
+     res["verified"] = True
+@@ -190,17 +280,36 @@ def account(sent, saved, days, kps=None, flush_sec=None, expect_days=None,
+         "reason": "OK",
+         "status": "OK",
+         "detail": "",
+-        "ok": True,
++        "ok": True,          # 只代表「完整通过」，见模块说明
++        "core_ok": True,     # 累计/合计/桶集合/桶内自洽都过（不含每日分布）
++        "verified": True,
+         "dist_verified": False,
+-        "dist": {"verified": False, "mismatch": [], "note": ""},
++        "dist": {"verified": False, "mismatch": [], "note": "", "missing_expect": []},
+         "hourly_bad": [],
++        "anomalies": [],
+     }
+ 
++    # 统计文件里的脏字段优先报：账目本身不可信时，后面的相等/分布判定都没有意义。
++    # 放在最前面是为了不出现「合计居然对得上所以放行」这种把坏数据洗白的结果。
++    anomalies = data_anomalies(days)
++    res["anomalies"] = anomalies
++    if anomalies:
++        res["reason"] = res["status"] = "DATA_FORMAT_ERROR"
++        res["ok"] = res["core_ok"] = res["verified"] = False
++        shown = ["%s.%s（%s）" % (a["date"] or "days", a["field"], a["why"])
++                 for a in anomalies[:6]]
++        res["detail"] = ("统计文件有 %d 处字段无法解析：%s%s；"
++                         "这些数据不能当作有效结果（需要看原始 stats.json）"
++                         % (len(anomalies), "；".join(shown),
++                            "；另有 %d 处" % (len(anomalies) - 6)
++                            if len(anomalies) > 6 else ""))
++        return res
++
+     if int(sent) != int(saved):
+         res["reason"] = res["status"] = "LOST_IN_FLUSH"
+         res["detail"] = ("发出 %d 与落盘累计 %d 不等，差 %+d 个键：钩子回调到 flush 之间丢了"
+                          % (sent, saved, int(saved) - int(sent)))
+-        res["ok"] = False
++        res["ok"] = res["core_ok"] = res["verified"] = False
+         return res
+ 
+     if int(saved) > int(disk_total):
+@@ -212,14 +321,14 @@ def account(sent, saved, days, kps=None, flush_sec=None, expect_days=None,
+             gone = sorted(set(expect_days) - set(per_day))
+             if gone:
+                 res["detail"] += "；缺少整日桶 %s" % ", ".join(gone)
+-        res["ok"] = False
++        res["ok"] = res["core_ok"] = res["verified"] = False
+         return res
+ 
+     if int(saved) < int(disk_total):
+         res["reason"] = res["status"] = "DUPLICATE_COUNT"
+         res["detail"] = ("磁盘合计 %d 比落盘累计 %d 多 %d 个键：存在重复计数"
+                          % (disk_total, saved, int(disk_total) - int(saved)))
+-        res["ok"] = False
++        res["ok"] = res["core_ok"] = res["verified"] = False
+         return res
+ 
+     # 桶内自洽：不需要外部期望值，任何情况下都要查
+@@ -229,7 +338,7 @@ def account(sent, saved, days, kps=None, flush_sec=None, expect_days=None,
+         res["reason"] = res["status"] = "BUCKET_INCONSISTENT"
+         res["detail"] = ("这些日期的 keys 与自身 hourly 之和不符：%s"
+                          "（数据自相矛盾，不能当作有效结果）" % ", ".join(bad))
+-        res["ok"] = False
++        res["ok"] = res["core_ok"] = res["verified"] = False
+         return res
+ 
+     if expect_days:
+@@ -241,14 +350,14 @@ def account(sent, saved, days, kps=None, flush_sec=None, expect_days=None,
+             res["reason"] = res["status"] = "DAY_MISMATCH"
+             res["detail"] = ("分日桶与运行区间不符：多出 %s，缺少 %s"
+                              % (extra or "无", missing or "无"))
+-            res["ok"] = False
++            res["ok"] = res["core_ok"] = res["verified"] = False
+             return res
+         zero_days = [d for d in sorted(want) if per_day.get(d, 0) <= 0]
+         if zero_days and disk_total > 0:
+             res["reason"] = res["status"] = "DAY_MISMATCH"
+             res["detail"] = ("这些日期有桶但计数为 0（运行区间内不该出现空桶）：%s"
+                              % ", ".join(zero_days))
+-            res["ok"] = False
++            res["ok"] = res["core_ok"] = res["verified"] = False
+             return res
+ 
+     dist = check_distribution(per_day, expect_days or [], expect_per_day,
+@@ -263,13 +372,17 @@ def account(sent, saved, days, kps=None, flush_sec=None, expect_days=None,
+             for m in dist["mismatch"][:6])
+         if len(dist["mismatch"]) > 6:
+             res["detail"] += "；另有 %d 天" % (len(dist["mismatch"]) - 6)
+-        res["ok"] = False
++        res["ok"] = res["core_ok"] = res["verified"] = False
+         return res
+ 
+     if not dist["verified"]:
++        # 核心账目全过，但每日分布核不了：既不是通过，也不是失败，是「无法验证」。
++        # ok 必须为 False —— R4.1 这里留 True，报告会读成「每日分布也通过了」。
+         res["reason"] = res["status"] = "OK_UNVERIFIED_DIST"
+-        res["detail"] = ("发出 %d = 落盘累计 %d = 磁盘合计 %d；%s 那天桶 %d；"
+-                         "每日分布无法验证：%s"
++        res["ok"] = res["verified"] = False
++        res["core_ok"] = True
++        res["detail"] = ("核心累计已对上：发出 %d = 落盘累计 %d = 磁盘合计 %d；%s 那天桶 %d；"
++                         "但每日分布无法验证：%s"
+                          % (sent, saved, disk_total, today_key, today_n, dist["note"]))
+         return res
+ 
+diff --git a/tests/soak_metrics_test.py b/tests/soak_metrics_test.py
+index 4147107..ff63078 100644
+--- a/tests/soak_metrics_test.py
++++ b/tests/soak_metrics_test.py
+@@ -84,7 +84,10 @@ days = {"2026-12-14": day(100, eqb(100)), "2026-12-15": day(200, eqb(200)),
+         "2026-12-16": day(300, eqb(300))}
+ a = sm.account(600, 600, days, kps=5, flush_sec=5,
+                expect_days=["2026-12-14", "2026-12-15", "2026-12-16"])
+-check("s3-ok", a["ok"], a["detail"])
++# 没给每日期望 → 核心累计通过、每日分布无法验证。R4.2：ok 只代表完整通过，
++# 这里必须是 core_ok 而不是 ok（旧写法断言 ok 为真是自相矛盾的）。
++check("s3-core-ok", a["core_ok"] and a["status"] == "OK_UNVERIFIED_DIST", a["status"])
++check("s3-not-ok", a["ok"] is False, "每日分布没验证却报了 ok=True")
+ check("s3-total", a["disk_total"] == 600, str(a["disk_total"]))
+ # 中间某天整个桶丢了：磁盘合计短、且缺的那天要点名出来
+ a2 = sm.account(600, 600, {"2026-12-14": day(100), "2026-12-16": day(300)},
+@@ -132,7 +135,8 @@ try:
+           (200, 80), str({k: v["keys"] for k, v in disk.items()}))
+     a = sm.account(280, 280, disk, kps=10, flush_sec=5,
+                    expect_days=["2026-12-14", "2026-12-15"])
+-    check("s4-account-ok", a["ok"], a["detail"])
++    # 同上：没给每日期望，只能断言「核心账目通过」，不能断言完整通过
++    check("s4-account-core-ok", a["core_ok"] and not a["ok"], a["status"])
+     # 切换后新开的 Store 读回来的就是两个桶，重启不合并、不重置
+     again = tc.Store()
+     with again.lock:
+@@ -356,7 +360,10 @@ a = sm.account(1000, 1000, {"2026-12-16": day(1000, eqb(1000))},
+ check("s11-unverified-status", a["reason"] == "OK_UNVERIFIED_DIST", a["reason"])
+ check("s11-unverified-flag", a["dist_verified"] is False, str(a["dist_verified"]))
+ check("s11-unverified-note", "无法验证" in a["detail"], a["detail"])
+-check("s11-unverified-not-ok-label", a["ok"] is True and a["status"] != "OK",
++# R4.2：未验证不许挂 ok=True。ok 只代表完整通过；核心账目通过看 core_ok。
++check("s11-unverified-not-ok", a["ok"] is False and a["verified"] is False,
++      "ok=%s verified=%s" % (a["ok"], a["verified"]))
++check("s11-unverified-core-ok", a["core_ok"] is True and a["status"] != "OK",
+       "status 必须点明未验证")
+ 
+ # 桶内自相矛盾：keys 与 hourly 之和对不上，不需要期望值也能抓
+@@ -444,6 +451,108 @@ check("s12-corrupt-badlines", s["files"][cur]["bad_lines"] == 2,
+ check("s12-legacy-api", sm.save_failures(rec("2026-12-16T00:00:00", TB)) == 1,
+       str(sm.save_failures(rec("2026-12-16T00:00:00", TB))))
+ 
++print("== S13 统计文件脏字段（不许崩、不许静默按 0）==")
++# 干净数据必须一条异常都不报
++check("s13-clean-no-anomaly",
++      sm.data_anomalies({"2026-12-16": day(10, eqb(10))}) == [],
++      str(sm.data_anomalies({"2026-12-16": day(10, eqb(10))})))
++check("s13-none-days", sm.data_anomalies(None) == [], "days 为 None 不该报格式错误")
++
++DIRTY = [
++    ("keys-str", {"keys": "12"}, "keys"),
++    ("keys-none", {"keys": None}, "keys"),
++    ("keys-bool", {"keys": True}, "keys"),
++    ("keys-negative", {"keys": -5}, "keys"),
++    ("keys-float", {"keys": 1.5}, "keys"),
++    ("keys-object", {"keys": {"a": 1}}, "keys"),
++    ("keys-missing", {}, "keys"),
++    ("bucket-not-dict", "不是桶", "bucket"),
++    ("hourly-short", {"keys": 0, "hourly": [0] * 23}, "hourly"),
++    ("hourly-negative", {"keys": 0, "hourly": [-1] + [0] * 23}, "hourly"),
++]
++for tag, bucket, field in DIRTY:
++    days = {"2026-12-16": bucket}
++    an = sm.data_anomalies(days)
++    check("s13-anomaly-" + tag, len(an) == 1 and an[0]["field"] == field, str(an))
++    # 关键：account() 必须自己扛住，不能抛异常（旧实现 keys="abc" 会抛 ValueError 逃出去）
++    try:
++        a = sm.account(0, 0, days, kps=10, flush_sec=5,
++                       expect_days=["2026-12-16"])
++        raised = ""
++    except Exception as e:      # noqa: BLE001
++        a, raised = None, "%s: %s" % (type(e).__name__, e)
++    check("s13-no-crash-" + tag, a is not None, raised)
++    if a is not None:
++        check("s13-status-" + tag, a["status"] == "DATA_FORMAT_ERROR", a["status"])
++        check("s13-flags-" + tag,
++              a["ok"] is False and a["core_ok"] is False and a["verified"] is False,
++              "ok=%s core_ok=%s" % (a["ok"], a["core_ok"]))
++        check("s13-detail-" + tag, "无法解析" in a["detail"], a["detail"][:80])
++
++# days 整个不是对象
++check("s13-days-not-dict", sm.data_anomalies(["x"])[0]["field"] == "days",
++      str(sm.data_anomalies(["x"])))
++a = sm.account(0, 0, ["x"], kps=10, flush_sec=5, expect_days=["2026-12-16"])
++check("s13-days-not-dict-status", a["status"] == "DATA_FORMAT_ERROR", a["status"])
++
++# hourly 里有怪值但 keys 合法：bucket_inconsistency 不许抛，也不许瞎判矛盾
++weird_h = {"2026-12-16": {"keys": 5, "hourly": ["x"] * 24}}
++check("s13-bucket-no-crash", sm.bucket_inconsistency(weird_h) == [],
++      str(sm.bucket_inconsistency(weird_h)))
++check("s13-bucket-anomaly", sm.data_anomalies(weird_h)[0]["field"] == "hourly",
++      str(sm.data_anomalies(weird_h)))
++
++print("== S14 每日期望不完整 / 解析不了 → 无法验证，不是通过 ==")
++c = sm.check_distribution({"2026-12-15": 100, "2026-12-16": 200},
++                          ["2026-12-15", "2026-12-16"],
++                          {"2026-12-15": 100})
++check("s14-partial-unverified", c["verified"] is False, str(c))
++check("s14-partial-missing-named", c["missing_expect"] == ["2026-12-16"], str(c))
++check("s14-partial-note", "期望不完整" in c["note"], c["note"])
++# 不完整的期望不能被当成「缺的那天期望 0」而报 mismatch
++check("s14-partial-no-mismatch", c["mismatch"] == [], str(c["mismatch"]))
++
++c = sm.check_distribution({"2026-12-16": 200}, ["2026-12-16"], {"2026-12-16": "abc"})
++check("s14-bad-value-unverified", c["verified"] is False, str(c))
++check("s14-bad-value-no-mismatch", c["mismatch"] == [], str(c["mismatch"]))
++
++c = sm.check_distribution({"2026-12-16": 200}, ["2026-12-16"], {"2026-12-16": 200})
++check("s14-full-verified", c["verified"] is True and c["mismatch"] == [], str(c))
++# 区间外的日期给了期望值：不影响判定
++c = sm.check_distribution({"2026-12-16": 200}, ["2026-12-16"],
++                          {"2026-12-16": 200, "2026-12-20": 9})
++check("s14-extra-expect-ignored", c["verified"] is True, str(c))
++
++print("== S15 status / reason / ok / core_ok 一致性 ==")
++CASES = [
++    ("ok", sm.account(100, 100, {"2026-12-16": day(100, eqb(100))}, kps=10,
++                      flush_sec=5, expect_days=["2026-12-16"],
++                      expect_per_day={"2026-12-16": 100}), "OK"),
++    ("unverified", sm.account(100, 100, {"2026-12-16": day(100, eqb(100))}, kps=10,
++                              flush_sec=5, expect_days=["2026-12-16"]),
++     "OK_UNVERIFIED_DIST"),
++    ("lost", sm.account(100, 90, {"2026-12-16": day(90, eqb(90))}, kps=10,
++                        flush_sec=5, expect_days=["2026-12-16"]), "LOST_IN_FLUSH"),
++    ("dirty", sm.account(0, 0, {"2026-12-16": {"keys": "x"}}, kps=10,
++                         flush_sec=5, expect_days=["2026-12-16"]),
++     "DATA_FORMAT_ERROR"),
++    ("dist-bad", sm.account(100, 100, {"2026-12-16": day(100, eqb(100))}, kps=10,
++                            flush_sec=5, expect_days=["2026-12-16"],
++                            expect_per_day={"2026-12-16": 101}),
++     "DAY_DIST_MISMATCH"),
++]
++for tag, a, want in CASES:
++    check("s15-reason-" + tag, a["reason"] == want and a["status"] == want,
++          "%s / %s" % (a["reason"], a["status"]))
++    check("s15-in-reasons-" + tag, a["status"] in sm.REASONS, a["status"])
++    check("s15-ok-only-on-OK-" + tag, a["ok"] is (want == "OK"),
++          "ok=%s 而 status=%s" % (a["ok"], a["status"]))
++    check("s15-core-ok-" + tag,
++          a["core_ok"] is (want in ("OK", "OK_UNVERIFIED_DIST")),
++          "core_ok=%s 而 status=%s" % (a["core_ok"], a["status"]))
++    check("s15-verified-matches-" + tag, a.get("verified") is (want == "OK"),
++          "verified=%s 而 status=%s" % (a.get("verified"), a["status"]))
++
+ print("\n== 汇总 ==")
+ print("PASS %d / FAIL %d" % (PASSED[0], len(FAILED)))
+ if FAILED:
+diff --git a/tests/soak_r2/launcher.ps1 b/tests/soak_r2/launcher.ps1
+index 629730f..428555d 100644
+--- a/tests/soak_r2/launcher.ps1
++++ b/tests/soak_r2/launcher.ps1
+@@ -322,6 +322,10 @@ $full = ($Minutes -ge 0.01) -and ($dur -ge ($target - 30))
+ $mapped = 0
+ if (-not $full) { $mapped = 10 }
+ if ($code -ne 0 -and $code -ne 10) { $mapped = 11 }
++# R4.2：soak_test 现在有第三种结论。核心累计对得上、但每日分布或日志扫描核不了时，
++# 它用退出码 2 + "RESULT: UNVERIFIED" 退出。这既不是通过，也不是崩溃，
++# 所以单独映射成 20，避免被 watchdog 当成异常去重启。
++if ($code -eq 2) { $mapped = 20 }
+ 
+ $exit = [ordered]@{
+     run_id = $RunId; campaign_id = $CampaignId; target_pid = $proc.Id
+diff --git a/tests/soak_r2/test_harness.py b/tests/soak_r2/test_harness.py
+index e51d3fe..42f6250 100644
+--- a/tests/soak_r2/test_harness.py
++++ b/tests/soak_r2/test_harness.py
+@@ -409,6 +409,27 @@ class TestWatchdogDryRun(unittest.TestCase):
+         self.assertIn("powershell.exe", src)
+         self.assertIn("pwsh.exe", src)
+ 
++    def test_unverified_exit_is_terminal(self):
++        """R4.2：mapped=20（核心通过但有项核不了）是终态，watchdog 不许当崩溃重启。"""
++        now = int(datetime.now(timezone.utc).timestamp())
++        with tempfile.TemporaryDirectory(dir=SCRATCH_ROOT) as tmp:
++            out = self.setup_evidence(
++                tmp,
++                hb={"ts": "x", "epoch": now, "pid": 999999, "stage": "running", "run_id": "r1"},
++                exit_obj={"run_id": "r1", "exit_code_mapped": 20})
++            p = run_ps(WATCHDOG, ["-OutRoot", out, "-DryRun"])
++            self.assertEqual(p.returncode, 0, p.stderr)
++            ev = self.last_event(out)
++            self.assertEqual(ev["reason"], "unverified-exit", ev)
++            self.assertEqual(ev["result"], "skipped", ev)
++            self.assertFalse(os.path.exists(os.path.join(out, "restarts.json")),
++                             "未验证态被当成崩溃重启了")
++
++    def test_launcher_maps_unverified_to_20(self):
++        """R4.2：launcher 必须把 soak_test 的退出码 2 映射成 20，不能混进 11（崩溃）。"""
++        src = read_text(LAUNCHER)
++        self.assertIn("if ($code -eq 2) { $mapped = 20 }", src)
++
+ 
+ if __name__ == "__main__":
+     unittest.main(verbosity=2)
+\ No newline at end of file
+diff --git a/tests/soak_r2/watchdog.ps1 b/tests/soak_r2/watchdog.ps1
+index b7d5b97..99e5d57 100644
+--- a/tests/soak_r2/watchdog.ps1
++++ b/tests/soak_r2/watchdog.ps1
+@@ -89,8 +89,9 @@ if ($ex) {
+         try { $code = [int]$ex.exit_code_mapped } catch { $code = $null }
+         if ($null -ne $code) {
+             $state.exit_code = $code
+-            if ($code -in @(0, 10, 12, 13, 14, 15)) {
+-                $state.reason = $(if ($code -in @(0, 10)) { "clean-exit" } else { "fatal-condition-$code" })
++            if ($code -in @(0, 10, 20, 12, 13, 14, 15)) {
++                # 20 = launcher 映射的「核心通过但有项无法验证」，是终态，不重启
++                $state.reason = $(if ($code -in @(0, 10)) { "clean-exit" } elseif ($code -eq 20) { "unverified-exit" } else { "fatal-condition-$code" })
+                 $state.result = "skipped"
+                 Emit $state; exit 0
+             }
+diff --git a/tests/soak_test.py b/tests/soak_test.py
+index 00f0c60..f88fe59 100644
+--- a/tests/soak_test.py
++++ b/tests/soak_test.py
+@@ -292,26 +292,50 @@ def main():
+         expect_per_day = parse_expect_per_day(args.expect_per_day)
+     except ValueError as e:
+         expect_err = str(e)
+-        print("!! --expect-per-day 解析失败：%s（本次按「无法验证分布」处理）" % e)
++        print("!! --expect-per-day 解析失败：%s（本次按「无法验证分布」处理，不能算通过）" % e)
+ 
+-    acct = soak_metrics.account(
+-        sent[0], saved[0], disk_days, kps=args.kps, flush_sec=tc.FLUSH_SEC,
+-        expect_days=soak_metrics.expected_days(started_at.date().isoformat(),
+-                                              ended_at.date().isoformat()),
+-        expect_per_day=expect_per_day or None)
+-    mem = soak_metrics.memory_stats(samples, threshold_mb=args.mem_budget_mb)
+-    save_scan = soak_metrics.scan_save_failures(
+-        [tc.LOG_FILE, tc.LOG_FILE + ".1"])
++    # 指标计算自己炸了（例如统计文件里有解析不了的字段）也必须留一份报告：
++    # 不许因为一个异常就什么都不写、什么都不打。R4.2 加了这层网。
++    internal_error = ""
++    try:
++        acct = soak_metrics.account(
++            sent[0], saved[0], disk_days, kps=args.kps, flush_sec=tc.FLUSH_SEC,
++            expect_days=soak_metrics.expected_days(started_at.date().isoformat(),
++                                                  ended_at.date().isoformat()),
++            expect_per_day=expect_per_day or None)
++        mem = soak_metrics.memory_stats(samples, threshold_mb=args.mem_budget_mb)
++        save_scan = soak_metrics.scan_save_failures(
++            [tc.LOG_FILE, tc.LOG_FILE + ".1"])
++    except Exception as e:
++        internal_error = "%s: %s" % (type(e).__name__, e)
++        acct = mem = save_scan = None
++        print("!! 指标计算异常：%s（照常写报告，判 FAILED）" % internal_error)
+ 
+     print("\n== 结果 ==")
+-    print("发出按键   : %d" % acct["sent"])
+-    print("落盘累计   : %d" % acct["saved"])
+-    print("磁盘合计   : %d（所有日期桶之和，长跑完整性看这个）" % acct["disk_total"])
+-    print("当天桶     : %s = %d（只用于日报表，不参与完整性判定）"
+-          % (acct["today_key"], acct["today_keys"]))
+-    for k in sorted(acct["per_day"]):
+-        print("  %s : %d" % (k, acct["per_day"][k]))
+-    print("跨日容差   : ≤ %d 个键（只用于首末两天的每日分布）" % acct["tolerance"])
++    if acct is None:
++        print("计数校验   : 未完成（指标计算异常）")
++        print("内存校验   : 未完成")
++        print("写盘失败   : 未扫描")
++    else:
++        print("发出按键   : %d" % acct["sent"])
++        print("落盘累计   : %d" % acct["saved"])
++        print("磁盘合计   : %d（所有日期桶之和，长跑完整性看这个）" % acct["disk_total"])
++        print("当天桶     : %s = %d（只用于日报表，不参与完整性判定）"
++              % (acct["today_key"], acct["today_keys"]))
++        for k in sorted(acct["per_day"]):
++            print("  %s : %d" % (k, acct["per_day"][k]))
++        print("跨日容差   : ≤ %d 个键（只用于首末两天的每日分布）" % acct["tolerance"])
++        print("计数校验   : %s，%s"
++              % ("完整通过" if acct["ok"] else
++                 ("核心累计通过（每日分布未验证）" if acct["core_ok"]
++                  else "失败（%s）" % acct["reason"]),
++                 acct["detail"]))
++        print("每日分布   : %s" % ("已验证：" + acct["dist"]["note"] if acct["dist_verified"]
++                                   else "无法验证：" + acct["dist"]["note"]))
++        print("内存校验   : %s，%s" % ("通过" if mem["ok"] else "失败", mem["detail"]))
++        print("写盘失败   : %d 条（%s）"
++              % (save_scan["count"], "统计完整" if save_scan["complete"]
++                 else "统计不完整，不能当零失败：" + save_scan["note"]))
+     print("跑时长     : %.1f 分钟（%s → %s）"
+           % (elapsed / 60.0, started_at.strftime("%Y-%m-%d %H:%M:%S"),
+              ended_at.strftime("%Y-%m-%d %H:%M:%S")))
+@@ -319,19 +343,14 @@ def main():
+                               else "失败，" + drain_res["detail"]))
+     print("最终 flush : %s" % (("做了，补落盘 %d 个键" % flush_n) if drain_res["ok"]
+                                else "跳过（线程没退，不允许 flush）"))
+-    print("计数校验   : %s，%s" % ("通过" if acct["ok"] else "失败（%s）" % acct["reason"],
+-                                  acct["detail"]))
+-    print("每日分布   : %s" % ("已验证：" + acct["dist"]["note"] if acct["dist_verified"]
+-                               else "无法验证：" + acct["dist"]["note"]))
+-    print("内存校验   : %s，%s" % ("通过" if mem["ok"] else "失败", mem["detail"]))
+-    print("写盘失败   : %d 条（%s）" % (save_scan["count"],
+-                                     "统计完整" if save_scan["complete"]
+-                                     else "统计不完整：" + save_scan["note"]))
+-
+-    v = soak_finalize.verdict(drain_res, acct, mem, flush_error)
+-    ok = v["ok"]
+-    if not ok:
++
++    v = soak_finalize.verdict(drain_res, acct, mem, flush_error, save_scan)
++    if v["reasons"]:
+         print("FAILED 原因: %s" % ", ".join(v["reasons"]))
++    if v["unverified"]:
++        print("未验证项   : %s%s"
++              % (", ".join(v["unverified"]),
++                 "" if v["reasons"] else "（这些没法核，所以本次不算通过）"))
+ 
+     if args.csv:
+         if csv_f:
+@@ -345,16 +364,28 @@ def main():
+          "ended_at": ended_at.strftime("%Y-%m-%dT%H:%M:%S"),
+          "elapsed_s": round(elapsed, 1), "planned_s": round(args.minutes * 60.0, 1),
+          "kps": args.kps, "data_dir": base,
+-         "save_failures": save_scan["count"],
+-         "save_failures_complete": save_scan["complete"],
+-         "save_failures_note": save_scan["note"],
++         "save_failures": save_scan["count"] if save_scan else None,
++         "save_failures_complete": save_scan["complete"] if save_scan else False,
++         "save_failures_note": save_scan["note"] if save_scan else "未扫描",
+          "expect_per_day_error": expect_err},
+         drain_res, acct, mem, flush_n=flush_n, flush_error=flush_error,
+         save_scan=save_scan)
++    if internal_error:
++        # 指标没算出来：result 不能靠 build_final 的默认值混过去
++        final["result"] = "FAILED"
++        final["verified"] = False
++        final["internal_error"] = internal_error
++        final["fail_reasons"] = ["INTERNAL_ERROR"] + list(final["fail_reasons"])
+     atomic_json(args.final_json, final)
+ 
+-    print("RESULT: %s" % ("ALL EXPECTED" if ok else "FAILED"))
+-    return 0 if ok else 1
++    if final["result"] == "PASSED":
++        rc, label = 0, "ALL EXPECTED"
++    elif final["result"] == "UNVERIFIED":
++        rc, label = 2, "UNVERIFIED"      # 独立退出码：脚本不能把它当 0 吞掉
++    else:
++        rc, label = 1, "FAILED"
++    print("RESULT: %s" % label)
++    return rc
+ 
+ 
+ if __name__ == "__main__":

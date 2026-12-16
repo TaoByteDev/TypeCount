@@ -250,6 +250,7 @@ $suites = @(
 )
 $testFail = @()
 $testPass = 0
+$testUnverified = @()
 $testSkipped = $false
 
 if ($DryRun) {
@@ -296,12 +297,22 @@ if ($SkipTests) {
             foreach ($line in ($r.Output -split "`r?`n")) { if ($line) { Add-Content -Path $log -Value ("    " + $line) -Encoding utf8 } }
             if ($r.Error) { foreach ($line in ($r.Error -split "`r?`n")) { if ($line) { Add-Content -Path $log -Value ("  E " + $line) -Encoding utf8 } } }
             $ok = (-not $r.TimedOut) -and ($r.ExitCode -eq 0) -and ($r.Output -match 'ALL EXPECTED')
-            $verdict = if ($r.TimedOut) { "TIMEOUT" } elseif ($r.ExitCode -ne 0) { "FAIL" } elseif ($ok) { "PASS" } else { "NO-RESULT" }
+            # R4.2：soak_test 有第三种结论。核心累计通过、但每日分布或日志扫描核不了时，
+            # 它用独立退出码 2 + "RESULT: UNVERIFIED" 退出。这既不是通过，也不该算失败，
+            # 所以单独记 PASS-UNVERIFIED —— 但必须留在日志和汇总里，不许悄悄当 PASS。
+            $unverified = (-not $r.TimedOut) -and ($r.ExitCode -eq 2) -and ($r.Output -match 'RESULT: UNVERIFIED')
+            $verdict = if ($r.TimedOut) { "TIMEOUT" } elseif ($ok) { "PASS" } elseif ($unverified) { "PASS-UNVERIFIED" } elseif ($r.ExitCode -ne 0) { "FAIL" } else { "NO-RESULT" }
             Log ("TEST {0} rc={1} timedout={2} elapsed={3}s -> {4}" -f $s.Name, $r.ExitCode, $r.TimedOut, $r.ElapsedSeconds, $verdict)
-            if ($ok) { $testPass++ } else { $testFail += [pscustomobject]@{ Name = $s.Name; Rc = $r.ExitCode; TimedOut = $r.TimedOut; Verdict = $verdict } }
+            if ($ok) { $testPass++ }
+            elseif ($unverified) { $testUnverified += [pscustomobject]@{ Name = $s.Name } }
+            else { $testFail += [pscustomobject]@{ Name = $s.Name; Rc = $r.ExitCode; TimedOut = $r.TimedOut; Verdict = $verdict } }
         }
     } finally { Pop-Location }
-    Log ("TESTS=SUMMARY pass={0} fail={1} skipped=False" -f $testPass, $testFail.Count)
+    Log ("TESTS=SUMMARY pass={0} unverified={1} fail={2} skipped=False" -f $testPass, $testUnverified.Count, $testFail.Count)
+    if ($testUnverified.Count -gt 0) {
+        $names = ($testUnverified | ForEach-Object { $_.Name }) -join ", "
+        Log ("!! 未完全验证的关卡：" + $names + " —— 核心指标通过，但有可核项缺失（每日分布/日志扫描），本次构建不视为完整验证")
+    }
     if ($testFail.Count -gt 0) {
         $names = ($testFail | ForEach-Object { "{0}({1})" -f $_.Name, $_.Verdict }) -join ", "
         throw ("测试未通过，停止打包：" + $names)

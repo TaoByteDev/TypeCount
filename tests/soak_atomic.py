@@ -11,6 +11,11 @@
 import json
 import os
 
+# 单独留一个可替换的 open：测试要独立制造「打开临时文件就失败」这一路，
+# 又不想去 patch builtins.open（那是全局副作用，会污染同一进程里别的测试）。
+_open = open
+_replace = os.replace    # 同上，测试要单独让「替换」这一步失败
+
 
 def atomic_json(path, obj, fsync=True):
     """把 obj 原子写到 path。成功 True，失败 False（失败会尽力清理 .tmp）。"""
@@ -22,12 +27,12 @@ def atomic_json(path, obj, fsync=True):
         d = os.path.dirname(path)
         if d:
             os.makedirs(d, exist_ok=True)
-        with open(tmp, "w", encoding="utf-8") as f:
+        with _open(tmp, "w", encoding="utf-8") as f:
             json.dump(obj, f, ensure_ascii=False, indent=2)
             f.flush()
             if fsync:
                 os.fsync(f.fileno())
-        os.replace(tmp, path)
+        _replace(tmp, path)
         ok = True
     except Exception:
         ok = False

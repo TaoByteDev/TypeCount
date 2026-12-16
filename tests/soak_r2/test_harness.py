@@ -409,6 +409,27 @@ class TestWatchdogDryRun(unittest.TestCase):
         self.assertIn("powershell.exe", src)
         self.assertIn("pwsh.exe", src)
 
+    def test_unverified_exit_is_terminal(self):
+        """R4.2：mapped=20（核心通过但有项核不了）是终态，watchdog 不许当崩溃重启。"""
+        now = int(datetime.now(timezone.utc).timestamp())
+        with tempfile.TemporaryDirectory(dir=SCRATCH_ROOT) as tmp:
+            out = self.setup_evidence(
+                tmp,
+                hb={"ts": "x", "epoch": now, "pid": 999999, "stage": "running", "run_id": "r1"},
+                exit_obj={"run_id": "r1", "exit_code_mapped": 20})
+            p = run_ps(WATCHDOG, ["-OutRoot", out, "-DryRun"])
+            self.assertEqual(p.returncode, 0, p.stderr)
+            ev = self.last_event(out)
+            self.assertEqual(ev["reason"], "unverified-exit", ev)
+            self.assertEqual(ev["result"], "skipped", ev)
+            self.assertFalse(os.path.exists(os.path.join(out, "restarts.json")),
+                             "未验证态被当成崩溃重启了")
+
+    def test_launcher_maps_unverified_to_20(self):
+        """R4.2：launcher 必须把 soak_test 的退出码 2 映射成 20，不能混进 11（崩溃）。"""
+        src = read_text(LAUNCHER)
+        self.assertIn("if ($code -eq 2) { $mapped = 20 }", src)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

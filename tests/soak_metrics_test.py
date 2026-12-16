@@ -84,7 +84,10 @@ days = {"2026-12-14": day(100, eqb(100)), "2026-12-15": day(200, eqb(200)),
         "2026-12-16": day(300, eqb(300))}
 a = sm.account(600, 600, days, kps=5, flush_sec=5,
                expect_days=["2026-12-14", "2026-12-15", "2026-12-16"])
-check("s3-ok", a["ok"], a["detail"])
+# 没给每日期望 → 核心累计通过、每日分布无法验证。R4.2：ok 只代表完整通过，
+# 这里必须是 core_ok 而不是 ok（旧写法断言 ok 为真是自相矛盾的）。
+check("s3-core-ok", a["core_ok"] and a["status"] == "OK_UNVERIFIED_DIST", a["status"])
+check("s3-not-ok", a["ok"] is False, "每日分布没验证却报了 ok=True")
 check("s3-total", a["disk_total"] == 600, str(a["disk_total"]))
 # 中间某天整个桶丢了：磁盘合计短、且缺的那天要点名出来
 a2 = sm.account(600, 600, {"2026-12-14": day(100), "2026-12-16": day(300)},
@@ -132,7 +135,8 @@ try:
           (200, 80), str({k: v["keys"] for k, v in disk.items()}))
     a = sm.account(280, 280, disk, kps=10, flush_sec=5,
                    expect_days=["2026-12-14", "2026-12-15"])
-    check("s4-account-ok", a["ok"], a["detail"])
+    # 同上：没给每日期望，只能断言「核心账目通过」，不能断言完整通过
+    check("s4-account-core-ok", a["core_ok"] and not a["ok"], a["status"])
     # 切换后新开的 Store 读回来的就是两个桶，重启不合并、不重置
     again = tc.Store()
     with again.lock:
@@ -356,7 +360,10 @@ a = sm.account(1000, 1000, {"2026-12-16": day(1000, eqb(1000))},
 check("s11-unverified-status", a["reason"] == "OK_UNVERIFIED_DIST", a["reason"])
 check("s11-unverified-flag", a["dist_verified"] is False, str(a["dist_verified"]))
 check("s11-unverified-note", "无法验证" in a["detail"], a["detail"])
-check("s11-unverified-not-ok-label", a["ok"] is True and a["status"] != "OK",
+# R4.2：未验证不许挂 ok=True。ok 只代表完整通过；核心账目通过看 core_ok。
+check("s11-unverified-not-ok", a["ok"] is False and a["verified"] is False,
+      "ok=%s verified=%s" % (a["ok"], a["verified"]))
+check("s11-unverified-core-ok", a["core_ok"] is True and a["status"] != "OK",
       "status 必须点明未验证")
 
 # 桶内自相矛盾：keys 与 hourly 之和对不上，不需要期望值也能抓
@@ -443,6 +450,108 @@ check("s12-corrupt-badlines", s["files"][cur]["bad_lines"] == 2,
 # 旧接口仍在：单份文本直接数条数
 check("s12-legacy-api", sm.save_failures(rec("2026-12-16T00:00:00", TB)) == 1,
       str(sm.save_failures(rec("2026-12-16T00:00:00", TB))))
+
+print("== S13 统计文件脏字段（不许崩、不许静默按 0）==")
+# 干净数据必须一条异常都不报
+check("s13-clean-no-anomaly",
+      sm.data_anomalies({"2026-12-16": day(10, eqb(10))}) == [],
+      str(sm.data_anomalies({"2026-12-16": day(10, eqb(10))})))
+check("s13-none-days", sm.data_anomalies(None) == [], "days 为 None 不该报格式错误")
+
+DIRTY = [
+    ("keys-str", {"keys": "12"}, "keys"),
+    ("keys-none", {"keys": None}, "keys"),
+    ("keys-bool", {"keys": True}, "keys"),
+    ("keys-negative", {"keys": -5}, "keys"),
+    ("keys-float", {"keys": 1.5}, "keys"),
+    ("keys-object", {"keys": {"a": 1}}, "keys"),
+    ("keys-missing", {}, "keys"),
+    ("bucket-not-dict", "不是桶", "bucket"),
+    ("hourly-short", {"keys": 0, "hourly": [0] * 23}, "hourly"),
+    ("hourly-negative", {"keys": 0, "hourly": [-1] + [0] * 23}, "hourly"),
+]
+for tag, bucket, field in DIRTY:
+    days = {"2026-12-16": bucket}
+    an = sm.data_anomalies(days)
+    check("s13-anomaly-" + tag, len(an) == 1 and an[0]["field"] == field, str(an))
+    # 关键：account() 必须自己扛住，不能抛异常（旧实现 keys="abc" 会抛 ValueError 逃出去）
+    try:
+        a = sm.account(0, 0, days, kps=10, flush_sec=5,
+                       expect_days=["2026-12-16"])
+        raised = ""
+    except Exception as e:      # noqa: BLE001
+        a, raised = None, "%s: %s" % (type(e).__name__, e)
+    check("s13-no-crash-" + tag, a is not None, raised)
+    if a is not None:
+        check("s13-status-" + tag, a["status"] == "DATA_FORMAT_ERROR", a["status"])
+        check("s13-flags-" + tag,
+              a["ok"] is False and a["core_ok"] is False and a["verified"] is False,
+              "ok=%s core_ok=%s" % (a["ok"], a["core_ok"]))
+        check("s13-detail-" + tag, "无法解析" in a["detail"], a["detail"][:80])
+
+# days 整个不是对象
+check("s13-days-not-dict", sm.data_anomalies(["x"])[0]["field"] == "days",
+      str(sm.data_anomalies(["x"])))
+a = sm.account(0, 0, ["x"], kps=10, flush_sec=5, expect_days=["2026-12-16"])
+check("s13-days-not-dict-status", a["status"] == "DATA_FORMAT_ERROR", a["status"])
+
+# hourly 里有怪值但 keys 合法：bucket_inconsistency 不许抛，也不许瞎判矛盾
+weird_h = {"2026-12-16": {"keys": 5, "hourly": ["x"] * 24}}
+check("s13-bucket-no-crash", sm.bucket_inconsistency(weird_h) == [],
+      str(sm.bucket_inconsistency(weird_h)))
+check("s13-bucket-anomaly", sm.data_anomalies(weird_h)[0]["field"] == "hourly",
+      str(sm.data_anomalies(weird_h)))
+
+print("== S14 每日期望不完整 / 解析不了 → 无法验证，不是通过 ==")
+c = sm.check_distribution({"2026-12-15": 100, "2026-12-16": 200},
+                          ["2026-12-15", "2026-12-16"],
+                          {"2026-12-15": 100})
+check("s14-partial-unverified", c["verified"] is False, str(c))
+check("s14-partial-missing-named", c["missing_expect"] == ["2026-12-16"], str(c))
+check("s14-partial-note", "期望不完整" in c["note"], c["note"])
+# 不完整的期望不能被当成「缺的那天期望 0」而报 mismatch
+check("s14-partial-no-mismatch", c["mismatch"] == [], str(c["mismatch"]))
+
+c = sm.check_distribution({"2026-12-16": 200}, ["2026-12-16"], {"2026-12-16": "abc"})
+check("s14-bad-value-unverified", c["verified"] is False, str(c))
+check("s14-bad-value-no-mismatch", c["mismatch"] == [], str(c["mismatch"]))
+
+c = sm.check_distribution({"2026-12-16": 200}, ["2026-12-16"], {"2026-12-16": 200})
+check("s14-full-verified", c["verified"] is True and c["mismatch"] == [], str(c))
+# 区间外的日期给了期望值：不影响判定
+c = sm.check_distribution({"2026-12-16": 200}, ["2026-12-16"],
+                          {"2026-12-16": 200, "2026-12-20": 9})
+check("s14-extra-expect-ignored", c["verified"] is True, str(c))
+
+print("== S15 status / reason / ok / core_ok 一致性 ==")
+CASES = [
+    ("ok", sm.account(100, 100, {"2026-12-16": day(100, eqb(100))}, kps=10,
+                      flush_sec=5, expect_days=["2026-12-16"],
+                      expect_per_day={"2026-12-16": 100}), "OK"),
+    ("unverified", sm.account(100, 100, {"2026-12-16": day(100, eqb(100))}, kps=10,
+                              flush_sec=5, expect_days=["2026-12-16"]),
+     "OK_UNVERIFIED_DIST"),
+    ("lost", sm.account(100, 90, {"2026-12-16": day(90, eqb(90))}, kps=10,
+                        flush_sec=5, expect_days=["2026-12-16"]), "LOST_IN_FLUSH"),
+    ("dirty", sm.account(0, 0, {"2026-12-16": {"keys": "x"}}, kps=10,
+                         flush_sec=5, expect_days=["2026-12-16"]),
+     "DATA_FORMAT_ERROR"),
+    ("dist-bad", sm.account(100, 100, {"2026-12-16": day(100, eqb(100))}, kps=10,
+                            flush_sec=5, expect_days=["2026-12-16"],
+                            expect_per_day={"2026-12-16": 101}),
+     "DAY_DIST_MISMATCH"),
+]
+for tag, a, want in CASES:
+    check("s15-reason-" + tag, a["reason"] == want and a["status"] == want,
+          "%s / %s" % (a["reason"], a["status"]))
+    check("s15-in-reasons-" + tag, a["status"] in sm.REASONS, a["status"])
+    check("s15-ok-only-on-OK-" + tag, a["ok"] is (want == "OK"),
+          "ok=%s 而 status=%s" % (a["ok"], a["status"]))
+    check("s15-core-ok-" + tag,
+          a["core_ok"] is (want in ("OK", "OK_UNVERIFIED_DIST")),
+          "core_ok=%s 而 status=%s" % (a["core_ok"], a["status"]))
+    check("s15-verified-matches-" + tag, a.get("verified") is (want == "OK"),
+          "verified=%s 而 status=%s" % (a.get("verified"), a["status"]))
 
 print("\n== 汇总 ==")
 print("PASS %d / FAIL %d" % (PASSED[0], len(FAILED)))

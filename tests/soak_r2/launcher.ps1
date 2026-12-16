@@ -322,6 +322,10 @@ $full = ($Minutes -ge 0.01) -and ($dur -ge ($target - 30))
 $mapped = 0
 if (-not $full) { $mapped = 10 }
 if ($code -ne 0 -and $code -ne 10) { $mapped = 11 }
+# R4.2：soak_test 现在有第三种结论。核心累计对得上、但每日分布或日志扫描核不了时，
+# 它用退出码 2 + "RESULT: UNVERIFIED" 退出。这既不是通过，也不是崩溃，
+# 所以单独映射成 20，避免被 watchdog 当成异常去重启。
+if ($code -eq 2) { $mapped = 20 }
 
 $exit = [ordered]@{
     run_id = $RunId; campaign_id = $CampaignId; target_pid = $proc.Id

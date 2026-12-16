@@ -89,8 +89,9 @@ if ($ex) {
         try { $code = [int]$ex.exit_code_mapped } catch { $code = $null }
         if ($null -ne $code) {
             $state.exit_code = $code
-            if ($code -in @(0, 10, 12, 13, 14, 15)) {
-                $state.reason = $(if ($code -in @(0, 10)) { "clean-exit" } else { "fatal-condition-$code" })
+            if ($code -in @(0, 10, 20, 12, 13, 14, 15)) {
+                # 20 = launcher 映射的「核心通过但有项无法验证」，是终态，不重启
+                $state.reason = $(if ($code -in @(0, 10)) { "clean-exit" } elseif ($code -eq 20) { "unverified-exit" } else { "fatal-condition-$code" })
                 $state.result = "skipped"
                 Emit $state; exit 0
             }

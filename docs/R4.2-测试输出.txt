@@ -1,0 +1,51 @@
+
+===== soak_metrics_test =====
+PASS 176 / FAIL 0
+RESULT: ALL EXPECTED
+rc=0
+
+===== soak_atomic_test =====
+PASS 33 / FAIL 0
+RESULT: ALL EXPECTED
+rc=0
+
+===== soak_finalize_test =====
+PASS 58 / FAIL 0
+RESULT: ALL EXPECTED
+rc=0
+
+===== packaging_test =====
+RESULT: ALL EXPECTED
+rc=0
+
+===== soak_r2/test_harness =====
+Ran 30 tests in 9.089s
+OK
+rc=0
+
+===== soak_test 短跑（无 --expect-per-day → UNVERIFIED / rc=2） =====
+发出按键   : 480
+落盘累计   : 480
+磁盘合计   : 480（所有日期桶之和，长跑完整性看这个）
+当天桶     : 2026-12-16 = 480（只用于日报表，不参与完整性判定）
+计数校验   : 核心累计通过（每日分布未验证），核心累计已对上：发出 480 = 落盘累计 480 = 磁盘合计 480；2026-12-16 那天桶 480；但每日分布无法验证：未提供每日期望计数（expect_per_day），只能核到「桶是否齐、合计是否对、桶内是否自洽」，每日分布本身无法验证
+每日分布   : 无法验证：未提供每日期望计数（expect_per_day），只能核到「桶是否齐、合计是否对、桶内是否自洽」，每日分布本身无法验证
+内存校验   : 通过，首段 12.93 MB / 末段 13.02 MB / 差 +0.10 MB；回归 跨度仅 0 分钟，不做 24h 外推；预算 1.5 MB/24h；异常样本 0 个
+写盘失败   : 0 条（统计不完整，不能当零失败：日志文件都不存在（本次没产生日志，也就无法确认「零失败」））
+线程收尾   : OK，线程均已确认退出：producer 0.004s, flusher 0.007s
+最终 flush : 做了，补落盘 0 个键
+未验证项   : DIST_UNVERIFIED, LOG_SCAN_INCOMPLETE（这些没法核，所以本次不算通过）
+RESULT: UNVERIFIED
+rc=2
+
+===== soak_test 负例（--expect-per-day 故意给错 → FAILED / rc=1） =====
+计数校验   : 失败（DAY_DIST_MISMATCH），每日分布不符：2026-12-16 实际 480 / 期望 300（容差 0）
+每日分布   : 已验证：单日运行，零容差
+FAILED 原因: DAY_DIST_MISMATCH
+未验证项   : LOG_SCAN_INCOMPLETE
+RESULT: FAILED
+rc=1
+
+===== build.ps1 -DryRun =====
+[19:23:32] VERSION-CONSISTENT py=1.4.6 iss=1.4.6 version_info=1.4.6 filevers=1,4,6,0
+[19:23:32] TESTS=WOULD_RUN suites=20
