@@ -37,6 +37,8 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _tmpdir  # noqa: E402  本次独占临时目录（v1.4.6）
 import soak_metrics  # noqa: E402  纯函数指标（R4）
+import soak_finalize  # noqa: E402  收尾编排（R4.1）
+from soak_atomic import atomic_json  # noqa: E402  原子写（R4.1，可离线故障注入）
 
 
 class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
@@ -84,23 +86,24 @@ def cpu_seconds():
     return to_s(kt) + to_s(ut)
 
 
-def _atomic_json(path, obj):
-    """原子写一份 JSON（先写 .tmp 再 replace）。写失败只退回控制台，不掩盖结果。"""
-    if not path:
-        return False
-    try:
-        d = os.path.dirname(path)
-        if d:
-            os.makedirs(d, exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(obj, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-        return True
-    except Exception:
-        return False
+def parse_expect_per_day(text):
+    """把 "2026-12-15=396112,2026-12-16=35156" 解析成 {date: n}；解析不了就抛 ValueError。"""
+    out = {}
+    for part in (text or "").replace(";", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            raise ValueError("每日期望格式不对：%r（应为 日期=键数）" % part)
+        k, v = part.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if len(k) != 10 or k[4] != "-" or k[7] != "-":
+            raise ValueError("每日期望的日期格式不对：%r" % k)
+        try:
+            out[k] = int(v)
+        except ValueError:
+            raise ValueError("每日期望的键数不是整数：%r" % v)
+    return out
 
 
 def main():
@@ -115,6 +118,10 @@ def main():
     ap.add_argument("--run-id", default="")
     ap.add_argument("--mem-budget-mb", type=float, default=1.5,
                     help="24 小时允许的私有内存净增长（默认 1.5，不要为了通过而调大）")
+    # 每日期望计数，形如 "2026-12-15=396112,2026-12-16=35156"。
+    # 不传就只能核「桶齐不齐 / 合计对不对 / 桶内自洽」，每日分布会标记为无法验证。
+    ap.add_argument("--expect-per-day", default="",
+                    help="每日期望计数，如 2026-12-15=396112,2026-12-16=35156")
     args = ap.parse_args()
 
     # 采样间隔自适应：保证至少采到 10 个点，否则内存判据会因为「样本不足」
@@ -168,7 +175,10 @@ def main():
             next_at += interval
             gap = next_at - time.perf_counter()
             if gap > 0:
-                time.sleep(gap)
+                # 用 stop.wait 而不是 time.sleep：低 kps 时 gap 可能长达 10 秒，
+                # time.sleep 会让收尾的 drain 白白等到超时，把正常退出误报成线程卡住。
+                if stop.wait(gap):
+                    break
             else:
                 next_at = time.perf_counter()   # 落后就重新对齐，不追帧
 
@@ -228,7 +238,7 @@ def main():
             if csv_w:
                 csv_w.writerow(rows[-1])
                 csv_f.flush()
-            _atomic_json(args.progress_json, {
+            atomic_json(args.progress_json, {
                 "run_id": args.run_id, "pid": os.getpid(),
                 "ts": dt.datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
                 "elapsed_s": round(el, 1), "sent": sent[0], "saved": saved[0],
@@ -237,17 +247,32 @@ def main():
     except KeyboardInterrupt:
         print("== 手动中断")
     finally:
+        # 顺序不能乱：先停 → 再确认线程真的退了 → 才允许最终 flush。
+        # 线程还活着就 flush，会和它并发写同一份 PEND：要么重复计数，
+        # 要么漏掉它后面又加进来的键，两种都会污染结论。
         stop.set()
-        th_p.join(timeout=5)
-        th_f.join(timeout=8)
-        time.sleep(0.2)
-        n, _ = tc.flush_once(store)
-        saved[0] += n
-        # 从磁盘重新读一遍，而不是读内存里的 store：这样「内存有、磁盘没有」
-        # 的写盘失败能被对账发现（旧实现直接读 store.day()，掩盖了写盘失败）
-        fr = tc.Store()
-        with fr.lock:
-            days_snapshot = json.loads(json.dumps(fr.data["days"]))
+        drain_res = soak_finalize.drain([("producer", th_p, 5.0),
+                                         ("flusher", th_f, 8.0)])
+        flush_n = 0
+        flush_error = ""
+        days_snapshot = {}
+        if drain_res["ok"]:
+            time.sleep(0.2)
+            try:
+                n, _ = tc.flush_once(store)
+                flush_n = n
+                saved[0] += n
+            except Exception as e:      # 最终 flush 自己炸了，也必须留痕
+                flush_error = "%s: %s" % (type(e).__name__, e)
+            # 从磁盘重新读一遍，而不是读内存里的 store：这样「内存有、磁盘没有」
+            # 的写盘失败能被对账发现（旧实现直接读 store.day()，掩盖了写盘失败）
+            try:
+                fr = tc.Store()
+                with fr.lock:
+                    days_snapshot = json.loads(json.dumps(fr.data["days"]))
+            except Exception as e:
+                if not flush_error:
+                    flush_error = "READ_BACK_FAILED %s: %s" % (type(e).__name__, e)
         try:
             ctypes.WinDLL("winmm").timeEndPeriod(1)
         except Exception:
@@ -261,19 +286,22 @@ def main():
     except Exception:
         disk_days = days_snapshot
 
-    acct = soak_metrics.account(sent[0], saved[0], disk_days, kps=args.kps,
-                               flush_sec=tc.FLUSH_SEC,
-                               expect_days=soak_metrics.expected_days(
-                                   started_at.date().isoformat(),
-                                   ended_at.date().isoformat()))
-    mem = soak_metrics.memory_stats(samples, threshold_mb=args.mem_budget_mb)
+    expect_per_day = {}
+    expect_err = ""
     try:
-        with open(os.path.join(base, "error.log"), "r", encoding="utf-8",
-                  errors="replace") as f:
-            err_txt = f.read()
-    except Exception:
-        err_txt = ""
-    save_fails = soak_metrics.save_failures(err_txt)
+        expect_per_day = parse_expect_per_day(args.expect_per_day)
+    except ValueError as e:
+        expect_err = str(e)
+        print("!! --expect-per-day 解析失败：%s（本次按「无法验证分布」处理）" % e)
+
+    acct = soak_metrics.account(
+        sent[0], saved[0], disk_days, kps=args.kps, flush_sec=tc.FLUSH_SEC,
+        expect_days=soak_metrics.expected_days(started_at.date().isoformat(),
+                                              ended_at.date().isoformat()),
+        expect_per_day=expect_per_day or None)
+    mem = soak_metrics.memory_stats(samples, threshold_mb=args.mem_budget_mb)
+    save_scan = soak_metrics.scan_save_failures(
+        [tc.LOG_FILE, tc.LOG_FILE + ".1"])
 
     print("\n== 结果 ==")
     print("发出按键   : %d" % acct["sent"])
@@ -283,43 +311,47 @@ def main():
           % (acct["today_key"], acct["today_keys"]))
     for k in sorted(acct["per_day"]):
         print("  %s : %d" % (k, acct["per_day"][k]))
-    print("跨日容差   : ≤ %d 个键（kps × flush）" % acct["tolerance"])
+    print("跨日容差   : ≤ %d 个键（只用于首末两天的每日分布）" % acct["tolerance"])
     print("跑时长     : %.1f 分钟（%s → %s）"
           % (elapsed / 60.0, started_at.strftime("%Y-%m-%d %H:%M:%S"),
              ended_at.strftime("%Y-%m-%d %H:%M:%S")))
+    print("线程收尾   : %s" % ("OK，" + drain_res["detail"] if drain_res["ok"]
+                              else "失败，" + drain_res["detail"]))
+    print("最终 flush : %s" % (("做了，补落盘 %d 个键" % flush_n) if drain_res["ok"]
+                               else "跳过（线程没退，不允许 flush）"))
     print("计数校验   : %s，%s" % ("通过" if acct["ok"] else "失败（%s）" % acct["reason"],
                                   acct["detail"]))
+    print("每日分布   : %s" % ("已验证：" + acct["dist"]["note"] if acct["dist_verified"]
+                               else "无法验证：" + acct["dist"]["note"]))
     print("内存校验   : %s，%s" % ("通过" if mem["ok"] else "失败", mem["detail"]))
-    print("写盘失败   : error.log 中 %d 条（与丢键分开统计）" % save_fails)
+    print("写盘失败   : %d 条（%s）" % (save_scan["count"],
+                                     "统计完整" if save_scan["complete"]
+                                     else "统计不完整：" + save_scan["note"]))
 
-    ok = acct["ok"] and mem["ok"]
+    v = soak_finalize.verdict(drain_res, acct, mem, flush_error)
+    ok = v["ok"]
     if not ok:
-        reasons = []
-        if not acct["ok"]:
-            reasons.append(acct["reason"])
-        if not mem["ok"]:
-            reasons.append("MEMORY_DRIFT")
-        print("FAILED 原因: %s" % ", ".join(reasons))
+        print("FAILED 原因: %s" % ", ".join(v["reasons"]))
 
     if args.csv:
         if csv_f:
             csv_f.close()
         print("CSV      : %s" % csv_path)
 
-    _atomic_json(args.final_json, {
-        "run_id": args.run_id, "pid": os.getpid(),
-        "ts": ended_at.strftime("%Y-%m-%dT%H:%M:%S"),
-        "started_at": started_at.strftime("%Y-%m-%dT%H:%M:%S"),
-        "ended_at": ended_at.strftime("%Y-%m-%dT%H:%M:%S"),
-        "sent": acct["sent"], "saved": acct["saved"],
-        "total": acct["disk_total"], "total_kind": "cumulative_all_days",
-        "today_key": acct["today_key"], "today_keys": acct["today_keys"],
-        "per_day": acct["per_day"], "tolerance": acct["tolerance"],
-        "reason": acct["reason"], "detail": acct["detail"], "ok_count": acct["ok"],
-        "elapsed_s": round(elapsed, 1), "planned_s": round(args.minutes * 60.0, 1),
-        "kps": args.kps, "ok_mem": mem["ok"], "mem": mem,
-        "save_failures": save_fails, "data_dir": base,
-        "result": "PASSED" if ok else "FAILED"})
+    final = soak_finalize.build_final(
+        {"run_id": args.run_id, "pid": os.getpid(),
+         "ts": ended_at.strftime("%Y-%m-%dT%H:%M:%S"),
+         "started_at": started_at.strftime("%Y-%m-%dT%H:%M:%S"),
+         "ended_at": ended_at.strftime("%Y-%m-%dT%H:%M:%S"),
+         "elapsed_s": round(elapsed, 1), "planned_s": round(args.minutes * 60.0, 1),
+         "kps": args.kps, "data_dir": base,
+         "save_failures": save_scan["count"],
+         "save_failures_complete": save_scan["complete"],
+         "save_failures_note": save_scan["note"],
+         "expect_per_day_error": expect_err},
+        drain_res, acct, mem, flush_n=flush_n, flush_error=flush_error,
+        save_scan=save_scan)
+    atomic_json(args.final_json, final)
 
     print("RESULT: %s" % ("ALL EXPECTED" if ok else "FAILED"))
     return 0 if ok else 1

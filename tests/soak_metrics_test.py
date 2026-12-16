@@ -54,7 +54,8 @@ def eqb(keys):
 print("== S1 不跨午夜 ==")
 days = {"2026-12-16": day(1000, eqb(1000))}
 a = sm.account(1000, 1000, days, kps=10, flush_sec=5,
-               expect_days=["2026-12-16"])
+               expect_days=["2026-12-16"],
+               expect_per_day={"2026-12-16": 1000})
 check("s1-ok", a["ok"], a["detail"])
 check("s1-reason-ok", a["reason"] == "OK", a["reason"])
 check("s1-disk-total", a["disk_total"] == 1000, str(a["disk_total"]))
@@ -65,7 +66,8 @@ days = {"2026-12-14": day(35156, eqb(35156)),
         "2026-12-15": day(396112, eqb(396112))}
 sent = 431268
 a = sm.account(sent, sent, days, kps=5, flush_sec=5,
-               expect_days=["2026-12-14", "2026-12-15"])
+               expect_days=["2026-12-14", "2026-12-15"],
+               expect_per_day={"2026-12-14": 35156, "2026-12-15": 396112})
 check("s2-ok", a["ok"], a["detail"])
 check("s2-disk-total", a["disk_total"] == 431268, str(a["disk_total"]))
 check("s2-today-is-last", a["today_key"] == "2026-12-15", a["today_key"])
@@ -92,7 +94,7 @@ check("s3-missing-day", not a2["ok"] and a2["reason"] == "STORAGE_LAG",
       a2["reason"])
 check("s3-missing-day-named", "2026-12-15" in a2["detail"], a2["detail"])
 # 合计对得上但某天整个缺失（另一天多算）→ 归 DAY_MISMATCH，且点名缺哪天
-a3 = sm.account(600, 600, {"2026-12-16": day(600)},
+a3 = sm.account(600, 600, {"2026-12-16": day(600, eqb(600))},
                 kps=5, flush_sec=5, expect_days=["2026-12-15", "2026-12-16"])
 check("s3-day-mismatch", not a3["ok"] and a3["reason"] == "DAY_MISMATCH",
       a3["reason"])
@@ -112,12 +114,16 @@ try:
     store = tc.Store()
     with store.lock:
         for _ in range(200):
-            store.day()["keys"] += 1
+            d = store.day()
+            d["keys"] += 1
+            d["hourly"][12] += 1
         store.save()
     cur["d"] = "2026-12-15"
     with store.lock:
         for _ in range(80):
-            store.day()["keys"] += 1
+            d2 = store.day()
+            d2["keys"] += 1
+            d2["hourly"][12] += 1
         store.save()
     disk = json.load(open(tc.DATA_FILE, encoding="utf-8"))["days"]
     check("s4-two-buckets", sorted(disk) == ["2026-12-14", "2026-12-15"],
@@ -293,6 +299,150 @@ try:
     check("s10-truncated-detected", False, "截断的 JSON 居然读成功了")
 except ValueError:
     check("s10-truncated-detected", True)
+
+print("== S11 每日计数分布（R4.1）==")
+# 单日：零容差，完全一致才过
+a = sm.account(1000, 1000, {"2026-12-16": day(1000, eqb(1000))},
+               kps=10, flush_sec=5, expect_days=["2026-12-16"],
+               expect_per_day={"2026-12-16": 1000})
+check("s11-single-ok", a["ok"] and a["reason"] == "OK", a["reason"])
+check("s11-single-verified", a["dist_verified"] is True, str(a["dist_verified"]))
+# 单日差 1 个键就要报：单日没有跨午夜，没有理由偏
+a = sm.account(1000, 1000, {"2026-12-16": day(1000, eqb(1000))},
+               kps=10, flush_sec=5, expect_days=["2026-12-16"],
+               expect_per_day={"2026-12-16": 1001})
+check("s11-single-off-by-one", not a["ok"] and a["reason"] == "DAY_DIST_MISMATCH",
+      a["reason"])
+check("s11-single-named", "2026-12-16" in a["detail"], a["detail"])
+
+# 跨午夜：kps=10 flush=5 → 容差 51。首日差正好 51 属正常归属错位，不能误判成丢键
+tol = sm.boundary_tolerance(10, 5)
+check("s11-tol-value", tol == 51, str(tol))
+days = {"2026-12-15": day(40000, eqb(40000)),
+        "2026-12-16": day(1060, eqb(1060))}
+a = sm.account(41060, 41060, days, kps=10, flush_sec=5,
+               expect_days=["2026-12-15", "2026-12-16"],
+               expect_per_day={"2026-12-15": 40000 + tol, "2026-12-16": 1060 - tol})
+check("s11-cross-midnight-in-tol", a["ok"], a["reason"] + " " + a["detail"])
+check("s11-cross-tol-verified", a["dist_verified"] is True, str(a["dist_verified"]))
+# 超容差 1 个键就报
+a = sm.account(41060, 41060, days, kps=10, flush_sec=5,
+               expect_days=["2026-12-15", "2026-12-16"],
+               expect_per_day={"2026-12-15": 40000 + tol + 1,
+                               "2026-12-16": 1060 - tol})
+check("s11-cross-over-tol", not a["ok"] and a["reason"] == "DAY_DIST_MISMATCH",
+      a["reason"])
+
+# 多日：中间一整天不跨午夜，差 1 个键也报
+days3 = {"2026-12-14": day(100, eqb(100)), "2026-12-15": day(5000, eqb(5000)),
+         "2026-12-16": day(200, eqb(200))}
+a = sm.account(5300, 5300, days3, kps=10, flush_sec=5,
+               expect_days=["2026-12-14", "2026-12-15", "2026-12-16"],
+               expect_per_day={"2026-12-14": 100, "2026-12-15": 5001,
+                               "2026-12-16": 199})
+check("s11-middle-day-zero-tol", not a["ok"] and a["reason"] == "DAY_DIST_MISMATCH",
+      a["reason"])
+check("s11-middle-day-named", "2026-12-15" in a["detail"], a["detail"])
+# 中间日容差 0，但首末日的容差不能顺延到中间日：差 tol 也不许过
+a = sm.account(5300, 5300, days3, kps=10, flush_sec=5,
+               expect_days=["2026-12-14", "2026-12-15", "2026-12-16"],
+               expect_per_day={"2026-12-14": 100, "2026-12-15": 5000 + tol,
+                               "2026-12-16": 200 - tol})
+check("s11-middle-not-edge-tol", not a["ok"], "中间日居然吃了首末容差")
+
+# 没给每日期望：必须明确「无法验证」，不能算通过
+a = sm.account(1000, 1000, {"2026-12-16": day(1000, eqb(1000))},
+               kps=10, flush_sec=5, expect_days=["2026-12-16"])
+check("s11-unverified-status", a["reason"] == "OK_UNVERIFIED_DIST", a["reason"])
+check("s11-unverified-flag", a["dist_verified"] is False, str(a["dist_verified"]))
+check("s11-unverified-note", "无法验证" in a["detail"], a["detail"])
+check("s11-unverified-not-ok-label", a["ok"] is True and a["status"] != "OK",
+      "status 必须点明未验证")
+
+# 桶内自相矛盾：keys 与 hourly 之和对不上，不需要期望值也能抓
+bad_bucket = {"2026-12-16": {"keys": 100, "hourly": [0] * 11 + [90] + [0] * 12,
+                             "backspace": 0, "active_seconds": 0}}
+a = sm.account(100, 100, bad_bucket, kps=10, flush_sec=5,
+               expect_days=["2026-12-16"], expect_per_day={"2026-12-16": 100})
+check("s11-bucket-inconsistent", not a["ok"] and a["reason"] == "BUCKET_INCONSISTENT",
+      a["reason"])
+check("s11-bucket-named", "2026-12-16" in a["detail"], a["detail"])
+check("s11-bucket-detector", sm.bucket_inconsistency(bad_bucket) == ["2026-12-16"],
+      str(sm.bucket_inconsistency(bad_bucket)))
+
+# 运行区间之外的日期桶：一天都不该有
+a = sm.account(1100, 1100, {"2026-12-15": day(50, eqb(50)),
+                            "2026-12-16": day(1050, eqb(1050))},
+               kps=10, flush_sec=5, expect_days=["2026-12-16"],
+               expect_per_day={"2026-12-16": 1050})
+check("s11-extra-bucket", not a["ok"], "区间外的桶被放过")
+
+print("== S12 日志轮转后的写盘失败统计（R4.1）==")
+logs = os.path.join(TMP, "logs")
+os.makedirs(logs, exist_ok=True)
+cur = os.path.join(logs, "error.log")
+rot = cur + ".1"
+
+
+def rec(ts, body):
+    return "[%s] %s\n" % (ts, body)
+
+
+TB = ("Traceback (most recent call last):\n"
+      "  File \"typecount.py\", line 839, in save\n"
+      "PermissionError: [WinError 5] 拒绝访问。: 'stats.json.tmp' -> 'stats.json'")
+
+# 当前日志里有 1 条失败 + 1 条普通提示
+with open(cur, "w", encoding="utf-8") as f:
+    f.write(rec("2026-12-15T20:53:39.100000", TB))
+    f.write(rec("2026-12-15T21:00:00.000000", "harden_data_dir 未成功，沿用继承权限"))
+s = sm.scan_save_failures([cur, rot])
+check("s12-current-count", s["count"] == 1, str(s))
+check("s12-current-complete", s["complete"] is True, s["note"])
+check("s12-current-files", s["files"][cur]["fail_records"] == 1, str(s["files"]))
+
+# 失败只在轮转日志里：不能因为读不到 .1 就报 0
+os.remove(cur)
+with open(rot, "w", encoding="utf-8") as f:
+    f.write(rec("2026-12-15T20:53:39.100000", TB))
+s = sm.scan_save_failures([cur, rot])
+check("s12-rotated-count", s["count"] == 1, str(s))
+
+# 同一条记录同时出现在当前日志和轮转日志：只算一次
+with open(cur, "w", encoding="utf-8") as f:
+    f.write(rec("2026-12-15T20:53:39.100000", TB))
+s = sm.scan_save_failures([cur, rot])
+check("s12-dedup-count", s["count"] == 1, str(s))
+check("s12-dedup-flag", s["dups"] == 1, str(s["dups"]))
+
+# 两条不同时间的失败：都要算
+with open(cur, "a", encoding="utf-8") as f:
+    f.write(rec("2026-12-15T22:10:00.000000", TB))
+s = sm.scan_save_failures([cur, rot])
+check("s12-two-distinct", s["count"] == 2, str(s))
+
+# 日志都不存在：必须报「不完整」，不能报「零失败」
+s = sm.scan_save_failures([os.path.join(logs, "nope.log"),
+                           os.path.join(logs, "nope.log.1")])
+check("s12-missing-incomplete", s["count"] == 0 and s["complete"] is False, str(s))
+check("s12-missing-note", "不存在" in s["note"], s["note"])
+
+# 内容损坏（没有记录头的裸行）：不完整，且裸行不算失败
+try:
+    os.remove(rot)
+except OSError:
+    pass
+with open(cur, "w", encoding="utf-8") as f:
+    f.write("这不是正常日志格式\n乱七八糟\n")
+s = sm.scan_save_failures([cur, rot])
+check("s12-corrupt-incomplete", s["complete"] is False, str(s["complete"]))
+check("s12-corrupt-zero", s["count"] == 0, str(s["count"]))
+check("s12-corrupt-badlines", s["files"][cur]["bad_lines"] == 2,
+      str(s["files"][cur]))
+
+# 旧接口仍在：单份文本直接数条数
+check("s12-legacy-api", sm.save_failures(rec("2026-12-16T00:00:00", TB)) == 1,
+      str(sm.save_failures(rec("2026-12-16T00:00:00", TB))))
 
 print("\n== 汇总 ==")
 print("PASS %d / FAIL %d" % (PASSED[0], len(FAILED)))
