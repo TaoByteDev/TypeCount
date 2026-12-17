@@ -45,7 +45,16 @@ function Test-PythonExe([string]$Path) {
     # 真的跑一次解释器才算数，避免把 Windows 应用商店的 python.exe 占位程序当可用。
     if (-not $Path) { return $null }
     if (-not (Test-Path -LiteralPath $Path)) { return $null }
-    $out = & $Path -c "import sys; print('%d.%d' % (sys.version_info[0], sys.version_info[1]))" 2>$null
+    # 商店占位程序（WindowsApps\python3.exe）一跑就往 stderr 吐 "Python was not found"，
+    # 在 $ErrorActionPreference=Stop 下这会变成终止性错误，直接把整个构建打断。
+    # 所以既 try/catch，也只保留真正的标准输出字符串。
+    $out = $null
+    try {
+        $out = & $Path -c "import sys; print('%d.%d' % (sys.version_info[0], sys.version_info[1]))" 2>&1 |
+            Where-Object { $_ -is [string] }
+    } catch {
+        return $null
+    }
     if ($LASTEXITCODE -ne 0 -or -not $out) { return $null }
     $v = ([string]($out | Select-Object -First 1)).Trim()
     if ($v -notmatch '^(\d+)\.(\d+)$') { return $null }
