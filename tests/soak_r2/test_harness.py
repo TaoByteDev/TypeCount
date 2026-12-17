@@ -379,6 +379,10 @@ class TestLauncherRealShortRun(unittest.TestCase):
             self.assertIsNotNone(ex.get("exit_code_kernel"), ex)
             self.assertIs(ex.get("exit_code_consistent"), True, ex)
             self.assertIn(ex.get("exit_code_mapped"), (0, 20), ex)
+            # 虚拟机被挂起/快照 stun 时要留痕：字段必须在，正常跑应该在噪声范围内
+            self.assertIn("clock_gap_s", ex, ex)
+            self.assertIsNotNone(ex.get("clock_gap_s"), ex)
+            self.assertLess(abs(float(ex["clock_gap_s"])), 30.0, ex)
 
             final_path = os.path.join(out, "final.json")
             self.assertTrue(os.path.exists(final_path), p.stdout + p.stderr)

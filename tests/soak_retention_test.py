@@ -110,6 +110,17 @@ def case_integration_keep():
     check("int-under-data-root",
           os.path.normcase(os.path.abspath(dd)).startswith(
               os.path.normcase(os.path.abspath(data_root))), dd)
+    # 日志通道：error.log 必须先建出来（空文件），这样"干净跑零失败"才是可确认的。
+    # 以前只在真出错时才建日志，于是干净跑永远只能报"无法确认零失败"。
+    check("int-error-log-created", os.path.isfile(os.path.join(dd, "error.log")), dd)
+    check("int-log-scan-complete", final.get("log_scan_complete") is True,
+          "log_scan_complete=%s" % final.get("log_scan_complete"))
+    check("int-save-scan-complete",
+          (final.get("save_scan") or {}).get("complete") is True,
+          "save_scan=%s" % final.get("save_scan"))
+    check("int-no-log-scan-unverified",
+          "LOG_SCAN_INCOMPLETE" not in (final.get("unverified_items") or []),
+          str(final.get("unverified_items")))
 
     # 证据目录是子进程建的，本进程不"拥有"它，直接整棵测试目录删掉即可
     _tmpdir.drop(work)

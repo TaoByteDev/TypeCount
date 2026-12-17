@@ -387,6 +387,21 @@ if ($code -ne 0 -and $code -ne 10) { $mapped = 11 }
 # 所以单独映射成 20，避免被 watchdog 当成异常去重启。
 if ($code -eq 2) { $mapped = 20 }
 
+# 时钟分叉检测：虚拟机被挂起或拍快照时 guest 会被 stun，进程的单调时钟停住、
+# 墙上时间照走，两边就会分叉（实测一次 240s 的跑变成 354s）。这种分段不能当成
+# 正常时长，必须留痕，否则报告里的"跑满 24 小时"是假的。
+$gap = $null
+$finalPath = Join-Path $OutRoot "final.json"
+if (Test-Path -LiteralPath $finalPath) {
+    try {
+        $fj = [IO.File]::ReadAllText($finalPath) | ConvertFrom-Json
+        if ($null -ne $fj.elapsed_s) { $gap = [math]::Round($dur - [double]$fj.elapsed_s, 1) }
+    } catch { Log ("读 final.json 算时钟差失败：" + $_.Exception.Message) }
+}
+if ($null -ne $gap -and [math]::Abs($gap) -gt 5) {
+    Log ("WARNING: 墙上时长比进程单调时钟多 ${gap}s —— 虚拟机可能被挂起/快照 stun，这段时长与采样不可信")
+}
+
 $exit = [ordered]@{
     run_id = $RunId; campaign_id = $CampaignId; target_pid = $proc.Id
     exit_code_raw = $code; exit_code_kernel = $kernelCode; exit_code_observer = $obsCode
@@ -397,6 +412,7 @@ $exit = [ordered]@{
     start = $t0.ToString("yyyy-MM-ddTHH:mm:ss"); end = $t1.ToString("yyyy-MM-ddTHH:mm:ss")
     duration_s = [math]::Round($dur, 1); planned_s = [math]::Round($target, 1)
     reached_full_hours = $full; reached_24h = ($dur -ge 86400 - 60)
+    clock_gap_s = $gap
 }
 ($exit | ConvertTo-Json -Depth 4) | Set-Content -Path (Join-Path $OutRoot "exit.json") -Encoding utf8
 Log ("soak exited raw=$code source=$source consistent=$consistent mapped=$mapped duration=$([math]::Round($dur,1))s full=$full")

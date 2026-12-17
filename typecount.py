@@ -295,6 +295,21 @@ def harden_data_dir(d=None):
 _DATA_DIR_READY = [False]
 
 
+def ensure_log_file():
+    """把 error.log 先建成空文件，让「通道活着但零失败」和「日志压根没建」能区分开。
+
+    v1.4.8：以前只有真出错才创建 error.log。长跑跑得干干净净时日志文件不存在，
+    验收侧按规矩只能说「无法确认零失败」，于是再干净的长跑也拿不到 PASSED。
+    先建空文件不改变任何记录内容（出错照旧 append），只是给"零失败"提供一个正面证据。
+    """
+    try:
+        if not os.path.exists(LOG_FILE):
+            with open(LOG_FILE, "a", encoding="utf-8"):
+                pass
+    except OSError:
+        pass
+
+
 def ensure_data_dir():
     """建目录 + 收权限，整个进程只做一次。"""
     if _DATA_DIR_READY[0]:
@@ -304,6 +319,7 @@ def ensure_data_dir():
     except Exception:
         return
     _DATA_DIR_READY[0] = True
+    ensure_log_file()
     if os.environ.get("TYPECOUNT_NO_ACL", "").strip().lower() in ("1", "true", "yes"):
         return
     if not harden_data_dir(DATA_DIR):
