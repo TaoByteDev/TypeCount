@@ -37,8 +37,33 @@ param(
 
 $ErrorActionPreference = "Continue"
 $Repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-$Py = "C:\Users\38251\AppData\Local\Programs\Python\Python313\python.exe"
-if (-not (Test-Path $Py)) { $Py = (Get-Command python.exe).Source }
+# 解释器探测（可移植）：不写死某台机器的用户目录，否则换机器/换账号就靠兜底。
+# 顺序：显式环境变量 -> 当前用户安装的 Python 3.13 -> 全机安装 -> PATH 上的 python.exe
+# 注意：WindowsApps 下的 0 字节 App 别名不能当解释器，必须排除。
+function Resolve-TcPython {
+    $cands = @()
+    if ($env:TYPECOUNT_PYTHON) { $cands += $env:TYPECOUNT_PYTHON }
+    if ($env:LOCALAPPDATA) { $cands += (Join-Path $env:LOCALAPPDATA "Programs\Python\Python313\python.exe") }
+    $cands += "C:\Program Files\Python313\python.exe"
+    foreach ($c in $cands) {
+        if ($c -and (Test-Path -LiteralPath $c)) {
+            $fi = Get-Item -LiteralPath $c -ErrorAction SilentlyContinue
+            if ($fi -and $fi.Length -gt 0) { return $fi.FullName }
+        }
+    }
+    $cmd = Get-Command python.exe -ErrorAction SilentlyContinue
+    if ($cmd) {
+        foreach ($s in @($cmd.Source)) {
+            if ($s -and (Test-Path -LiteralPath $s)) {
+                $fi = Get-Item -LiteralPath $s -ErrorAction SilentlyContinue
+                if ($fi -and $fi.Length -gt 0) { return $fi.FullName }
+            }
+        }
+    }
+    return $null
+}
+$Py = Resolve-TcPython
+if (-not $Py) { Write-Error "找不到可用的 python.exe（可用环境变量 TYPECOUNT_PYTHON 指定）"; exit 15 }
 if (-not $OutRoot) { $OutRoot = Join-Path $Repo "docs\soak-r2" }
 # 默认数据根：与仓库同级（仓库在 D:\TypeCountSoak\repo 时就是 D:\TypeCountSoak\soak-data）
 # 不放 %TEMP%：系统存储感知会在低磁盘时清理临时目录，长跑数据会被清掉。
@@ -227,6 +252,11 @@ $startEpoch = [int][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
 $proc = Start-Process -FilePath $Py -ArgumentList $argList -WorkingDirectory $Repo `
     -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
 
+# 进程句柄必须当场抓住：进程退出之后再读 $proc.Handle 会变成 null，
+# 那样内核退出码通道就永久失效，只剩 observer 单通道（实测踩过）。
+$procHandle = $null
+try { $procHandle = $proc.Handle } catch { Log ("抓取进程句柄失败：" + $_.Exception.Message) }
+
 $runJson = [ordered]@{
     run_id = $RunId; campaign_id = $CampaignId; target_pid = $proc.Id; launcher_pid = $PID
     start = $t0.ToString("yyyy-MM-ddTHH:mm:ss"); minutes = $Minutes; kps = $Kps
@@ -280,14 +310,35 @@ using System.Runtime.InteropServices;
 public static class TCExitProbe {
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr hObject);
 }
 '@
 $kernelCode = $null
+$hUse = $procHandle
+$hOpened = $false
 try {
     if (-not ("TCExitProbe" -as [type])) { Add-Type -TypeDefinition $probe -ErrorAction Stop }
-    $codeBox = [uint32]0
-    if ([TCExitProbe]::GetExitCodeProcess($proc.Handle, [ref]$codeBox)) { $kernelCode = [int]$codeBox }
+    if (-not $hUse -or $hUse -eq [IntPtr]::Zero) {
+        # 句柄当场没抓到时的兜底：按 PID 重新开一个（PROCESS_QUERY_LIMITED_INFORMATION=0x1000）
+        $hUse = [TCExitProbe]::OpenProcess(0x1000, $false, [int]$proc.Id)
+        $hOpened = $true
+    }
+    if ($hUse -and $hUse -ne [IntPtr]::Zero) {
+        $codeBox = [uint32]0
+        if ([TCExitProbe]::GetExitCodeProcess($hUse, [ref]$codeBox)) { $kernelCode = [int]$codeBox }
+        else { Log ("GetExitCodeProcess 返回失败，LastError=" + [Runtime.InteropServices.Marshal]::GetLastWin32Error()) }
+    } else {
+        Log "拿不到进程句柄（Process.Handle 为空且 OpenProcess 失败），内核退出码通道不可用"
+    }
 } catch { Log ("GetExitCodeProcess 失败：" + $_.Exception.Message) }
+finally {
+    if ($hOpened -and $hUse -and $hUse -ne [IntPtr]::Zero) {
+        try { [void][TCExitProbe]::CloseHandle($hUse) } catch { }
+    }
+}
 
 $obsCode = $null
 $ev = Join-Path $OutRoot "events.jsonl"
@@ -304,7 +355,16 @@ if (Test-Path -LiteralPath $ev) {
     }
 }
 
+# 双通道核对：只有两个通道都有值、且相等，才算"一致"。
+# 单通道（例如内核句柄拿不到）不能自证一致——那只是没办法交叉核对，必须显式记成 false。
+$channels = 0
+if ($null -ne $kernelCode) { $channels++ }
+if ($null -ne $obsCode) { $channels++ }
 $consistent = $true
+if ($channels -lt 2) {
+    $consistent = $false
+    Log "退出码只有 $channels 个通道有值（kernel=$kernelCode observer=$obsCode），单通道无法交叉核对"
+}
 if ($null -ne $kernelCode -and $null -ne $obsCode -and $kernelCode -ne $obsCode) {
     $consistent = $false
     Log "退出码不一致：kernel=$kernelCode observer=$obsCode（按 kernel 记，标记 inconsistent）"
@@ -331,6 +391,7 @@ $exit = [ordered]@{
     run_id = $RunId; campaign_id = $CampaignId; target_pid = $proc.Id
     exit_code_raw = $code; exit_code_kernel = $kernelCode; exit_code_observer = $obsCode
     exit_code_source = $source; exit_code_consistent = $consistent
+    exit_code_channels = $channels
     exit_code_mapped = $mapped
     data_root = $DataRoot; data_dir = $DataDir
     start = $t0.ToString("yyyy-MM-ddTHH:mm:ss"); end = $t1.ToString("yyyy-MM-ddTHH:mm:ss")

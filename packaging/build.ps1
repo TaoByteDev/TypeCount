@@ -246,6 +246,8 @@ $suites = @(
     # R4.1：原子写故障注入 + 收尾编排（同样是秒级离线）
     @{ Name = "soak_atomic_test"; Args = @("tests\soak_atomic_test.py") },
     @{ Name = "soak_finalize_test"; Args = @("tests\soak_finalize_test.py") },
+    # R4.3：长跑证据保留（正常退出不许删 stats.json）+ 保留/清理边界
+    @{ Name = "soak_retention_test"; Args = @("tests\soak_retention_test.py") },
     @{ Name = "soak_test"; Args = @("tests\soak_test.py", "--minutes", "1") }
 )
 $testFail = @()

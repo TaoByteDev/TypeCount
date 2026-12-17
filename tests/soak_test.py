@@ -134,6 +134,10 @@ def main():
     env_base = os.environ.get("TYPECOUNT_SOAK_DIR")
     if env_base:
         base = _tmpdir.make_in(env_base, "soak_run")
+        # R4.3：调用方指定了持久数据根，说明这次数据是**证据**，报告要能核对原始 stats.json。
+        # 以前 atexit 会把这份目录一并删掉，结果是 final.json 里的 data_dir 指向一个
+        # 已经不存在的目录（正常退出必删，只有被 watchdog 打死才侥幸留下）。这里摘掉自动清理。
+        _tmpdir.retain(base)
     else:
         base = _tmpdir.make("tc_soak")
     os.environ["TYPECOUNT_DIR"] = base

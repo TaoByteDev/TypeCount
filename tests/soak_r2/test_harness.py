@@ -64,6 +64,13 @@ class TestLauncherStatic(unittest.TestCase):
         self.assertIn("exit_code_observer", self.src)
         self.assertIn("exit_code_consistent", self.src)
         self.assertIn('$_ -like "*$RunId*"', self.src)
+        # R4.3：进程退出后 $proc.Handle 会变 null，句柄必须当场抓
+        self.assertLess(self.src.index("$procHandle = $proc.Handle"),
+                        self.src.index("$proc.WaitForExit()"),
+                        "句柄必须在 WaitForExit 之前抓")
+        # 单通道不能自证一致，且必须把通道数写进 exit.json
+        self.assertIn("if ($channels -lt 2)", self.src)
+        self.assertIn("exit_code_channels = $channels", self.src)
 
     def test_archive_previous_segment(self):
         self.assertIn("Archive-PreviousSegment", self.src)
@@ -345,6 +352,39 @@ class TestLauncherRuntime(unittest.TestCase):
             if fails:
                 self.assertEqual(fails, ["stale-soak-test-running"], fails)
                 self.assertEqual(p.returncode, 15)
+
+
+class TestLauncherRealShortRun(unittest.TestCase):
+    """R4.3：真跑 18 秒，核对两处实测暴露过的缺陷有没有修好。
+
+    背景（VM 上实测）：① 进程退出后读 $proc.Handle 得到 null，内核退出码通道一直失效，
+    exit.json 却仍写 consistent=true；② 长跑正常退出时 atexit 把数据目录一起删了，
+    final.json 的 data_dir 指向不存在的目录。
+    """
+
+    def test_exit_json_channels_and_evidence_retained(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH_ROOT) as tmp:
+            out = os.path.join(tmp, "evidence")
+            data = os.path.join(tmp, "data")
+            os.makedirs(data)
+            p = run_ps(LAUNCHER, ["-RunIdBase", "r43-short", "-Minutes", "0.3", "-Kps", "2",
+                                  "-OutRoot", out, "-DataRoot", data,
+                                  "-HeartbeatIntervalSeconds", "5"], timeout=240)
+            exit_path = os.path.join(out, "exit.json")
+            self.assertTrue(os.path.exists(exit_path), p.stdout + p.stderr)
+            ex = json.loads(read_text(exit_path))
+            self.assertEqual(ex.get("exit_code_channels"), 2, ex)
+            self.assertIsNotNone(ex.get("exit_code_kernel"), ex)
+            self.assertIs(ex.get("exit_code_consistent"), True, ex)
+            self.assertIn(ex.get("exit_code_mapped"), (0, 20), ex)
+
+            final_path = os.path.join(out, "final.json")
+            self.assertTrue(os.path.exists(final_path), p.stdout + p.stderr)
+            final = json.loads(read_text(final_path))
+            dd = final.get("data_dir") or ""
+            self.assertTrue(os.path.isdir(dd), "证据目录退出后被删了: %s" % dd)
+            self.assertTrue(os.path.isfile(os.path.join(dd, "stats.json")),
+                            "stats.json 不在: %s" % dd)
 
 
 class TestWatchdogDryRun(unittest.TestCase):

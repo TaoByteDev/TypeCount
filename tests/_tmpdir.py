@@ -27,6 +27,7 @@ import tempfile
 
 _CREATED = []        # 登记过的绝对路径（原样，报告用）
 _REAL = {}           # normcase(abspath) -> (登记时 realpath, st_dev, st_ino)
+_RETAINED = set()    # 明确要求保留（不自动清理）的 key，证据目录用
 
 
 def _key(path):
@@ -67,6 +68,26 @@ def make_in(parent, prefix):
     """在指定父目录下建本次独占子目录。父目录本身永远不会被删。"""
     os.makedirs(parent, exist_ok=True)
     return _register(tempfile.mkdtemp(prefix=prefix + "_", dir=parent))
+
+
+def retain(path):
+    """把本进程建的**那一个**目录从自动清理里摘出来，返回是否摘除成功。
+
+    用途：长跑把统计数据写在调用方指定的持久数据根下时，那份数据是报告的原始证据，
+    进程退出不能删。只认登记过且完全相等的路径，子路径/外来路径一律拒绝。
+    摘除后 atexit 不再删它，也不会被 cleanup_all() 删掉。
+    """
+    key = _key(path)
+    if key not in _REAL:
+        print("RETAIN-REFUSED not-owned: %s" % path)
+        return False
+    _RETAINED.add(key)
+    print("RETAIN-OK %s" % path)
+    return True
+
+
+def is_retained(path):
+    return _key(path) in _RETAINED
 
 
 def owned(path):
@@ -136,9 +157,16 @@ def drop(path):
 
 
 def cleanup_all():
-    """删掉本次建的所有目录，失败逐个报出来。返回是否全部成功。"""
+    """删掉本次建的所有目录，失败逐个报出来。返回是否全部成功。
+
+    被 retain() 摘出来的目录一律不动（它们是证据，不是垃圾）。
+    """
     fails = []
+    kept = 0
     for d in reversed(list(_CREATED)):
+        if is_retained(d):
+            kept += 1
+            continue
         if not os.path.exists(d):
             continue
         if not owned(d):
@@ -153,7 +181,7 @@ def cleanup_all():
             print("CLEANUP-FAILED %s %s" % (d, why))
         print("CLEANUP: %d 个目录没删掉（不扩大删除范围，请手工处理）" % len(fails))
         return False
-    print("CLEANUP-OK %d dirs" % len(_CREATED))
+    print("CLEANUP-OK %d dirs (retained %d)" % (len(_CREATED) - kept, kept))
     return True
 
 
