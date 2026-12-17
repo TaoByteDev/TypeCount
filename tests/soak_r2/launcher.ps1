@@ -398,7 +398,9 @@ if (Test-Path -LiteralPath $finalPath) {
         if ($null -ne $fj.elapsed_s) { $gap = [math]::Round($dur - [double]$fj.elapsed_s, 1) }
     } catch { Log ("读 final.json 算时钟差失败：" + $_.Exception.Message) }
 }
-if ($null -ne $gap -and [math]::Abs($gap) -gt 5) {
+# 阈值 30 秒：launcher 自己的收尾开销（等 observer 收尸、写证据）实测就有 10~16 秒，
+# 这不是 stun；真正的挂起/快照停顿是分钟级，30 秒能把两者分开。
+if ($null -ne $gap -and [math]::Abs($gap) -gt 30) {
     Log ("WARNING: 墙上时长比进程单调时钟多 ${gap}s —— 虚拟机可能被挂起/快照 stun，这段时长与采样不可信")
 }
 
