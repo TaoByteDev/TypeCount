@@ -363,7 +363,9 @@ class TestLauncherRealShortRun(unittest.TestCase):
     """
 
     def test_exit_json_channels_and_evidence_retained(self):
-        with tempfile.TemporaryDirectory(dir=SCRATCH_ROOT) as tmp:
+        # 数据根不能落在 Temp（launcher 的 dataroot_policy 会拒绝），所以建在仓库上一级
+        parent = os.path.dirname(REPO)
+        with tempfile.TemporaryDirectory(dir=parent, prefix="tc_r43_") as tmp:
             out = os.path.join(tmp, "evidence")
             data = os.path.join(tmp, "data")
             os.makedirs(data)
