@@ -316,6 +316,16 @@ public static class TCExitProbe {
     public static extern bool CloseHandle(IntPtr hObject);
 }
 '@
+# 退出码原始值是 DWORD（0..4294967295）。被强杀（TerminateProcess）或异常崩溃时常见
+# 0xFFFFFFFF，直接 [int] 会抛「值对 Int32 太大」，两个通道会一起被打掉，最后退化成
+# fallback=1 / consistent=false（实测踩过：3 分钟分段被 kill 后 kernel/observer 都空）。
+# 统一按有符号 32 位解释，两个通道用同一口径，才能真的交叉核对。
+function ConvertTo-TcSignedCode($raw) {
+    $u = [int64]$raw
+    if ($u -gt 2147483647) { return [int]($u - 4294967296) }
+    return [int]$u
+}
+
 $kernelCode = $null
 $hUse = $procHandle
 $hOpened = $false
@@ -328,7 +338,7 @@ try {
     }
     if ($hUse -and $hUse -ne [IntPtr]::Zero) {
         $codeBox = [uint32]0
-        if ([TCExitProbe]::GetExitCodeProcess($hUse, [ref]$codeBox)) { $kernelCode = [int]$codeBox }
+        if ([TCExitProbe]::GetExitCodeProcess($hUse, [ref]$codeBox)) { $kernelCode = ConvertTo-TcSignedCode $codeBox }
         else { Log ("GetExitCodeProcess 返回失败，LastError=" + [Runtime.InteropServices.Marshal]::GetLastWin32Error()) }
     } else {
         Log "拿不到进程句柄（Process.Handle 为空且 OpenProcess 失败），内核退出码通道不可用"
@@ -348,7 +358,8 @@ if (Test-Path -LiteralPath $ev) {
             Where-Object { $_ -like '*"event": "EXIT"*' -and $_ -like "*$RunId*" }
         if ($hits) {
             $last = $hits | Select-Object -Last 1
-            try { $obsCode = [int](($last | ConvertFrom-Json).exit_code) } catch { }
+            # observer 写的是原始 DWORD（强杀时是 4294967295），必须和内核通道同一口径
+            try { $obsCode = ConvertTo-TcSignedCode ([int64](($last | ConvertFrom-Json).exit_code)) } catch { }
             if ($null -ne $obsCode) { break }
         }
         Start-Sleep -Seconds 1

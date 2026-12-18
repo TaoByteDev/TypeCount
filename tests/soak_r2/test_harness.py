@@ -72,6 +72,20 @@ class TestLauncherStatic(unittest.TestCase):
         self.assertIn("if ($channels -lt 2)", self.src)
         self.assertIn("exit_code_channels = $channels", self.src)
 
+    def test_exit_code_unsigned_normalized(self):
+        """被强杀时退出码是 4294967295（DWORD），直接 [int] 会抛异常并把两个通道一起打掉。
+
+        实测：3 分钟分段被 Stop-Process -Force 杀掉后，kernel 和 observer 都变 null，
+        exit.json 退化成 fallback=1 / channels=0 / consistent=false——看起来像"拿不到退出码"，
+        其实是被 32 位转换炸掉的。两个通道必须走同一个有符号归一化函数。
+        """
+        self.assertIn("function ConvertTo-TcSignedCode", self.src)
+        self.assertIn("ConvertTo-TcSignedCode $codeBox", self.src)
+        self.assertIn("ConvertTo-TcSignedCode ([int64]", self.src)
+        # 不允许再出现裸的 Int32 强转
+        self.assertNotIn("[int]$codeBox", self.src)
+        self.assertNotIn("$obsCode = [int](", self.src)
+
     def test_archive_previous_segment(self):
         self.assertIn("Archive-PreviousSegment", self.src)
         self.assertIn('"history"', self.src)
