@@ -257,6 +257,8 @@ $suites = @(
     @{ Name = "soak_finalize_test"; Args = @("tests\soak_finalize_test.py") },
     # R4.3：长跑证据保留（正常退出不许删 stats.json）+ 保留/清理边界
     @{ Name = "soak_retention_test"; Args = @("tests\soak_retention_test.py") },
+    # R4.4：退出码归一化的真实运行测试（真调 PowerShell + 真进程三结局，不是字符串断言）
+    @{ Name = "soak_exitcode_test"; Args = @("tests\soak_r2\test_exitcode_runtime.py") },
     @{ Name = "soak_test"; Args = @("tests\soak_test.py", "--minutes", "1") }
 )
 $testFail = @()
