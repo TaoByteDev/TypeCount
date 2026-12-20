@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-打字统计 TypeCount  v1.4.7
+打字统计 TypeCount  v1.4.8
 ----------------
 后台静默监听全局按键（中文、英文、数字、符号、表情面板全都算），
 每 5 秒把增量落盘，每晚 22:00 弹出「今天打了多少」。
+
+许可证：MIT（v1.4.8 起；v1.4.7 及更早的已发布版本为 GPL-3.0）
 
 用法：
     pythonw typecount.py            后台常驻
@@ -28,7 +30,7 @@ import threading
 import time
 import traceback
 
-VERSION = "1.4.7"
+VERSION = "1.4.8"
 
 REPORT_HOUR = int(os.environ.get("TYPECOUNT_REPORT_HOUR", "22"))
 FLUSH_SEC = 5.0

@@ -430,20 +430,21 @@ def case_installer_hardened():
 
 
 def case_license_and_notices():
-    """v1.4.7：GPL-3.0 正文 + 第三方声明，且不擅改第三方版权文本。"""
+    """v1.4.8：MIT 正文 + 第三方声明，且不擅改第三方版权文本。"""
     lic_path = os.path.join(ROOT, "LICENSE")
     if not os.path.isfile(lic_path):
         check("license-exists", False, "缺 LICENSE")
         return
     lic = open(lic_path, encoding="utf-8").read()
     checks = [
-        ("GNU GENERAL PUBLIC LICENSE" in lic),
-        ("Version 3, 29 June 2007" in lic),
-        ("END OF TERMS AND CONDITIONS" in lic),
-        ("How to Apply These Terms" in lic),
-        (len(lic) > 30000),
+        ("MIT License" in lic),
+        ("Permission is hereby granted, free of charge" in lic),
+        ('THE SOFTWARE IS PROVIDED "AS IS"' in lic),
+        ("Copyright (c) 2026 TaoByteDev" in lic),
+        ("GNU GENERAL PUBLIC LICENSE" not in lic),
+        (500 < len(lic) < 3000),
     ]
-    check("license-is-gpl3", all(checks), "长度=%d 各项=%s" % (len(lic), checks))
+    check("license-is-mit", all(checks), "长度=%d 各项=%s" % (len(lic), checks))
 
     notices = os.path.join(ROOT, "THIRD_PARTY_NOTICES.md")
     if not os.path.isfile(notices):
@@ -459,8 +460,8 @@ def case_license_and_notices():
           "含不改声明=%s" % ("不修改" in nt and "版权声明" in nt))
     readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
     check("readme-mentions-license",
-          ("LICENSE" in readme) and ("GPL" in readme),
-          "README 指向许可证=%s" % (("LICENSE" in readme) and ("GPL" in readme)))
+          ("LICENSE" in readme) and ("MIT" in readme),
+          "README 指向许可证=%s" % (("LICENSE" in readme) and ("MIT" in readme)))
 
 
 def case_release_docs():

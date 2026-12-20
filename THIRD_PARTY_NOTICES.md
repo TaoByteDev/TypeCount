@@ -8,7 +8,7 @@
 
 ### Python 解释器（python3xx.dll + 标准库）
 - 项目：CPython
-- 许可证：Python Software Foundation License Version 2（PSF-2.0），与 GPL-3.0 兼容
+- 许可证：Python Software Foundation License Version 2（PSF-2.0），与 MIT 兼容
 - 形式：PyInstaller 以 `_internal\` 目录随包分发
 - 版权：Copyright © Python Software Foundation
 - 说明：本项目不修改 CPython 源码，只做二进制打包
@@ -19,7 +19,7 @@
 - 说明：本项目不修改 Tcl/Tk 源码
 
 ### 本项目自身代码
-- 许可证：GNU General Public License v3.0（见仓库根目录 `LICENSE`）
+- 许可证：MIT License（见仓库根目录 `LICENSE`；v1.4.8 起由 GPL-3.0 变更，此前版本仍为 GPL-3.0）
 - 版权：Copyright © TaoByteDev
 
 ## 二、只在构建/开发时使用（不随安装包分发）
@@ -39,21 +39,21 @@
 - 用途：仅 `tools\make_icons.py` 生成图标、以及预览图测试
 - 说明：不在运行时代码路径里，`typecount.py` 不 import PIL
 
-## 三、许可证兼容性结论（GPL-3.0 项目本体）
+## 三、许可证兼容性结论（MIT 项目本体）
 
-| 组件 | 许可证 | 与 GPL-3.0 的关系 | 结论 |
+| 组件 | 许可证 | 与 MIT 的关系 | 结论 |
 | --- | --- | --- | --- |
-| CPython | PSF-2.0 | 兼容、可再分发 | 无冲突 |
-| Tcl/Tk | BSD 类 | 兼容、可再分发 | 无冲突 |
+| CPython | PSF-2.0 | 宽松许可，可再分发、可被 MIT 项目包含 | 无冲突 |
+| Tcl/Tk | BSD 类 | 宽松许可，可再分发 | 无冲突 |
 | PyInstaller | GPL-2.0-or-later + 打包例外 | 只在构建期使用，产物不受其 GPL 约束 | 无冲突 |
 | Inno Setup | 专有 EULA，允许分发产物 | 只在构建期使用，产物可自由分发 | 无冲突 |
 | Pillow | MIT-CMU | 仅开发期使用 | 无冲突 |
 
-因此项目本体选择 GPL-3.0 不存在许可证冲突。
+因此项目本体选择 MIT 不存在许可证冲突。MIT 比 GPL-3.0 更宽松，本表结论只会更容易满足，不会变难。
 
 ## 四、维护约定
 
-1. 新增任何运行时依赖前，先在这里登记许可证并确认与 GPL-3.0 兼容。
+1. 新增任何运行时依赖前，先在这里登记许可证并确认与 MIT 兼容（GPL/AGPL 类 copyleft 组件不能作为运行时依赖并入本项目）。
 2. **不得修改**任何第三方组件的版权声明、许可证文本或作者署名。
 3. 若将来随包分发新的二进制组件，必须同时提供其许可证文本的获取方式（仓库只放链接与说明）。
 4. 本文件由 `tests\packaging_test.py::case_license_and_notices` 做存在性回归检查。

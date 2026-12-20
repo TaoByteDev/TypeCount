@@ -3,7 +3,7 @@
 ; 不联网、不加自更新、不写安装目录里的统计数据。
 
 #define MyAppName "TypeCount"
-#define MyAppVersion "1.4.7"
+#define MyAppVersion "1.4.8"
 #define MyAppPublisher "TaoByteDev"
 #define MyAppExeName "TypeCount.exe"
 
