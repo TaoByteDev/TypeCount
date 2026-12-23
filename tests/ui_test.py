@@ -28,6 +28,8 @@ sys.path.insert(0, ROOT)
 BASE = _tmpdir.make("tc_ui")   # 本次独占目录，只删这一份（v1.4.6）
 os.environ["TYPECOUNT_DIR"] = BASE
 os.environ["TYPECOUNT_REPORT_HOUR"] = "3"
+# 用例按中文文案找按钮（「知道了」「复制文字版」），语言钉死 zh
+os.environ["TYPECOUNT_LANG"] = "zh"
 
 import tkinter  # noqa: E402
 

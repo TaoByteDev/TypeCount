@@ -1,5 +1,7 @@
 # TypeCount · 每日打字统计
 
+**中文** · [English](README.en.md)
+
 一个 Windows 小工具：在后台安静地数你今天按了多少次键，每晚 22:00 弹一张小卡片告诉你今天的成绩。
 
 **只数次数，不记录你打了什么。不联网，不上传，没有账号。**
@@ -43,6 +45,15 @@
 直接下载新版安装包，双击覆盖安装即可。**统计数据不会被覆盖**，装完接着用。
 
 版本兼容说明：[docs/UPGRADE.md](docs/UPGRADE.md)
+
+## 界面语言
+
+界面有**中文和 English**两套，装完就能切：
+
+- 默认跟 Windows 显示语言走（中文系统 → 中文，其余 → 英文）
+- 主界面右上角有个小按钮，点一下立刻换，选择记进 `settings.json`
+- 想强制钉死某一种，设环境变量 `TYPECOUNT_LANG=zh` 或 `TYPECOUNT_LANG=en`
+- 安装程序同样跟系统语言走，不会多弹一个语言选择框
 
 ## 你的数据在哪
 
@@ -91,6 +102,7 @@ TypeCount 使用 **MIT License**，全文见仓库根目录 [LICENSE](LICENSE)�
 源码、构建、测试文档在下面这些地方：
 
 - [docs/INSTALL.md](docs/INSTALL.md) · [docs/UNINSTALL.md](docs/UNINSTALL.md) · [docs/UPGRADE.md](docs/UPGRADE.md)
+- 英文版：[docs/INSTALL.en.md](docs/INSTALL.en.md) · [docs/UNINSTALL.en.md](docs/UNINSTALL.en.md) · [docs/UPGRADE.en.md](docs/UPGRADE.en.md)
 - [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) —— 发布前验收清单
 - [docs/RELEASE_NOTES_DRAFT.md](docs/RELEASE_NOTES_DRAFT.md) —— 发行说明草稿
 - [docs/发行能力审计-v1.4.7.md](docs/发行能力审计-v1.4.7.md) —— 发行基础设施现状与缺口

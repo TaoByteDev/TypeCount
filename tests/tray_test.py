@@ -27,6 +27,10 @@ import _tmpdir
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
+# 这个用例集断的是中文文案（ST_TEXT / 按钮字），所以把语言钉死在 zh，
+# 免得在英文界面的机器上跑出假失败
+os.environ["TYPECOUNT_LANG"] = "zh"
+
 BASE = _tmpdir.make("tc_tray")   # 本次独占目录，只删这一份（v1.4.6）
 os.environ["TYPECOUNT_DIR"] = BASE
 

@@ -1,5 +1,7 @@
 # 卸载 TypeCount
 
+**中文** · [English](UNINSTALL.en.md)
+
 ---
 
 ## 一、标准卸载（推荐）

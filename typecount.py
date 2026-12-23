@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
 """
-打字统计 TypeCount  v1.4.8
+打字统计 TypeCount  v1.5.0
 ----------------
 后台静默监听全局按键（中文、英文、数字、符号、表情面板全都算），
 每 5 秒把增量落盘，每晚 22:00 弹出「今天打了多少」。
 
 许可证：MIT（v1.4.8 起；v1.4.7 及更早的已发布版本为 GPL-3.0）
+
+v1.5.0 起界面支持中文 / English：默认跟系统界面语言走，也可以在主界面右上角
+一键切换，或用环境变量 TYPECOUNT_LANG=zh|en 钉死。
 
 用法：
     pythonw typecount.py            后台常驻
@@ -30,13 +33,288 @@ import threading
 import time
 import traceback
 
-VERSION = "1.4.8"
+VERSION = "1.5.0"
 
 REPORT_HOUR = int(os.environ.get("TYPECOUNT_REPORT_HOUR", "22"))
 FLUSH_SEC = 5.0
 CHECK_SEC = 10.0
 KEEP_DAYS = 400
 TOPN = 4
+
+# ---------------------------------------------------------------- 多语言
+# 界面上的每一句人话都放这张表，key 只写一次，语言一行一列。
+# 加一门新语言：每条补一列，再把语言码加进 LANGS 就行，代码别处不用动。
+LANGS = ("zh", "en")
+LANG = ["zh"]        # 当前生效语言；resolve_language() 在启动时定下来
+
+STR = {
+    # 应用名与托盘
+    "app.name": {"zh": "打字统计", "en": "TypeCount"},
+    "tray.paused_suffix": {"zh": "（已暂停）", "en": " (paused)"},
+    "tray.menu_open": {"zh": "打开主界面", "en": "Open window"},
+    "tray.menu_pause": {"zh": "暂停监听", "en": "Pause tracking"},
+    "tray.menu_resume": {"zh": "恢复监听", "en": "Resume tracking"},
+    "tray.menu_status": {"zh": "查看当前监听状态", "en": "Status"},
+    "tray.menu_quit": {"zh": "退出程序", "en": "Quit"},
+
+    # 监听状态
+    "state.init": {"zh": "初始化中", "en": "Starting"},
+    "state.listening": {"zh": "正在监听", "en": "Tracking"},
+    "state.paused": {"zh": "已暂停", "en": "Paused"},
+    "state.error": {"zh": "监听异常", "en": "Hook error"},
+    "state.quitting": {"zh": "正在退出", "en": "Quitting"},
+    "status.current": {"zh": "当前状态：%s", "en": "Status: %s"},
+    "status.paused_dropped": {
+        "zh": "，暂停期间已忽略 %d 次按键（不算丢失）",
+        "en": " — %d keypresses ignored while paused (not lost)"},
+
+    # 主窗口
+    "ui.starting": {"zh": "初始化中", "en": "Starting"},
+    "ui.unit_keys": {"zh": "次按键", "en": "keys"},
+    "ui.sub_count": {"zh": "次按键 · 删除 %d 次", "en": "keys · %d backspaces"},
+    "ui.pause": {"zh": "暂停监听", "en": "Pause"},
+    "ui.resume": {"zh": "恢复监听", "en": "Resume"},
+    "ui.today": {"zh": "查看今天", "en": "Today"},
+    "ui.quit": {"zh": "退出", "en": "Quit"},
+    "ui.hint": {"zh": "关掉这个窗口只是收进托盘，统计继续跑",
+                "en": "Closing this window only hides it to the tray; counting keeps running"},
+    "ui.apps_check": {"zh": "记录前台程序名（只记 exe 名，不记窗口标题和输入内容）",
+                      "en": "Record foreground app names (exe name only, no window titles or typed text)"},
+    # 切换按钮显示的是“点它会变成哪门语言”
+    "ui.lang": {"zh": "English", "en": "中文"},
+    "ui.settings_fail_title": {"zh": "设置没保存", "en": "Settings not saved"},
+    "ui.settings_fail_body": {
+        "zh": "这个开关没能写进磁盘，已恢复成原来的状态。\n可能是磁盘满或数据目录不可写，稍后再试。",
+        "en": "That switch could not be written to disk, so it was reverted.\nThe disk may be full or the data folder unwritable. Try again later."},
+    "ui.privacy_title": {"zh": "打字统计 · 隐私说明", "en": "TypeCount · Privacy"},
+
+    # 统计卡片
+    "report.date_md": {"zh": "%d 月 %d 日", "en": "%s %d"},
+    "report.weekday": {"zh": "周%s", "en": "%s"},
+    "report.generated": {"zh": "%s 生成", "en": "%s"},
+    "report.today": {"zh": "今天一共打了", "en": "Typed today"},
+    "report.keys_unit": {"zh": "次按键", "en": "keys"},
+    "report.cmp_up": {"zh": "▲ 比昨天多 %s（+%.0f%%）", "en": "▲ %s more than yesterday (+%.0f%%)"},
+    "report.cmp_down": {"zh": "▼ 比昨天少 %s（-%.0f%%）", "en": "▼ %s fewer than yesterday (-%.0f%%)"},
+    "report.cmp_none": {"zh": "· 昨天没有记录", "en": "· no data yesterday"},
+    "report.peak": {"zh": "最忙时段", "en": "Busiest"},
+    "report.backspace": {"zh": "删除键", "en": "Backspace"},
+    "report.active": {"zh": "动着的时间", "en": "Active"},
+    "report.times": {"zh": "%d 次", "en": "%d"},
+    "report.hourly": {"zh": "全天分布", "en": "By hour"},
+    "report.hourly_peak": {"zh": "峰值 %s 次", "en": "peak %s"},
+    "report.apps": {"zh": "主要在哪儿打的", "en": "Where you typed"},
+    "report.no_data": {"zh": "还没有记录", "en": "No data yet"},
+    "report.ok": {"zh": "知道了", "en": "Got it"},
+    "report.copy": {"zh": "复制文字版", "en": "Copy as text"},
+    "report.copied": {"zh": "已复制", "en": "Copied"},
+    "report.footer": {"zh": "含中英文、数字、标点、表情面板的全部按键",
+                      "en": "Counts every key: letters, digits, punctuation, emoji"},
+    "report.copy_body": {"zh": "%s 打字统计\n一共 %d 次按键，删除 %d 次\n最忙时段 %s\n动着的时间 %s",
+                         "en": "TypeCount %s\n%d keys, %d backspaces\nBusiest %s\nActive %s"},
+
+    # 数字与时长单位
+    "unit.wan": {"zh": "%.1f 万", "en": "%.1fk"},
+    "unit.hour_min": {"zh": "%d 小时 %d 分", "en": "%dh %02dm"},
+    "unit.min": {"zh": "%d 分钟", "en": "%dm"},
+    "unit.sec": {"zh": "%d 秒", "en": "%ds"},
+    "unit.not_started": {"zh": "还没开始", "en": "Not yet"},
+
+    # 启动期弹窗
+    "msg.start_fail": {
+        "zh": "打字统计启动失败：托盘或键盘钩子没能初始化。\n\n"
+              "程序会安全退出，不会留下后台监听。\n"
+              "想只用后台统计、不要托盘，可以用 --headless 启动。",
+        "en": "TypeCount failed to start: the tray icon or the keyboard hook could not be initialized.\n\n"
+              "The program will exit safely and leave nothing running in the background.\n"
+              "To count in the background without a tray icon, start it with --headless."},
+    "msg.already_running": {
+        "zh": "打字统计已经在运行了，不会重复启动。\n\n",
+        "en": "TypeCount is already running, so a second copy was not started.\n\n"},
+    "msg.other_session": {
+        "zh": "打字统计已经在另一个登录会话里运行了。\n\n"
+              "两个实例同时写一份统计数据会互相覆盖，所以这次不启动。\n",
+        "en": "TypeCount is already running in another sign-in session.\n\n"
+              "Two instances writing the same stats file would overwrite each other, so this copy was not started.\n"},
+    "msg.running_hint": {
+        "zh": "如果托盘里看不到图标，可以用任务管理器确认一下，或先执行 --stop 再启动。",
+        "en": "If the tray icon is missing, check Task Manager, or run --stop and start again."},
+
+    # 命令行
+    "cli.date": {"zh": "日期:", "en": "Date:"},
+    "cli.keys": {"zh": "按键:", "en": "Keys:"},
+    "cli.backspace": {"zh": "退格:", "en": "Backspace:"},
+    "cli.active": {"zh": "活跃秒:", "en": "Active seconds:"},
+    "cli.peak": {"zh": "最忙时段:", "en": "Busiest:"},
+    "cli.apps": {"zh": "应用:", "en": "Apps:"},
+    "cli.report_shown": {"zh": "已经弹过报告:", "en": "Report shown:"},
+    "cli.forget_none": {"zh": "没有应用名记录需要清除", "en": "No app-name records to clear"},
+    "cli.forget_dry": {"zh": "将会删除 %d 天里的 %d 条应用名统计（按键、退格、时段不受影响）",
+                       "en": "Would remove %d app-name entries across %d days (keys, backspaces and hourly data unaffected)"},
+    "cli.forget_done": {"zh": "已删除 %d 天里的 %d 条应用名统计；按键、退格、时段数据未改动",
+                        "en": "Removed %d app-name entries across %d days; keys, backspaces and hourly data unchanged"},
+    "cli.forget_confirm": {"zh": "确认清除请再执行一次并加 --yes：python typecount.py --forget-apps --yes",
+                           "en": "Run it again with --yes to confirm: python typecount.py --forget-apps --yes"},
+    "cli.no_stats": {"zh": "还没有统计数据", "en": "No stats yet"},
+
+    # --stop 的输出
+    "stop.unexpected": {
+        "zh": "停止操作遇到未预期的错误（已记录到 error.log）。没有结束任何进程，pid 文件保留；"
+              "可以重试一次，或用任务管理器按 pid 手动处理。",
+        "en": "Stop hit an unexpected error (logged to error.log). No process was ended and the pid file was kept; "
+              "retry once, or end the process by pid in Task Manager."},
+    "stop.no_pid": {"zh": "没有在跑：找不到 pid 记录",
+                    "en": "Not running: no pid file found"},
+    "stop.rec_corrupt": {
+        "zh": "daemon.pid 的内容已经损坏（空文件、不是数字、负数 PID 或读取失败），"
+              "读不出有效的进程号。没有结束任何进程，这份记录原样保留。\n"
+              "处理办法：确认后台统计没在跑之后，直接删除 daemon.pid，再重新启动一次"
+              "后台统计；如果后台统计还在跑，请用任务管理器按名字结束 python.exe / "
+              "pythonw.exe 对应的统计进程。",
+        "en": "daemon.pid is corrupt (empty file, not a number, negative pid, or unreadable), "
+              "so there is no usable process id. No process was ended and the file was kept as is.\n"
+              "What to do: once you are sure the counter is not running, delete daemon.pid and "
+              "start it again; if it is still running, end the python.exe / pythonw.exe process "
+              "by name in Task Manager."},
+    "stop.legacy": {
+        "zh": "pid %d 的记录是旧格式（只有 pid、没有创建时间）。pid 会被系统复用，"
+              "只凭 pid 和脚本路径没法确认它是不是统计进程，所以没有动它，记录保留。\n"
+              "处理办法：用任务管理器结束 pid %d 后重新启动一次统计（新版会把记录写成两行）；"
+              "确认没有统计在跑时，也可以删除 daemon.pid。",
+        "en": "The record for pid %d is the old format (pid only, no creation time). Pids get "
+              "reused, so a pid plus script path cannot prove this is the counting process; it "
+              "was left alone and the record kept.\n"
+              "What to do: end pid %d in Task Manager and start the counter again (new versions "
+              "write two lines); if you are sure nothing is running, you may delete daemon.pid."},
+    "stop.bad_format": {
+        "zh": "pid %d 的记录格式不合规（多余行、空行、或创建时间非法）。无法确认它"
+              "是不是统计进程，没有动它，记录保留。\n"
+              "处理办法：用任务管理器结束 pid %d 后重新启动一次统计（新版会写入严格两行）；"
+              "确认没有统计在跑时，也可以删除 daemon.pid。",
+        "en": "The record for pid %d is malformed (extra lines, blank lines, or an invalid "
+              "creation time). It cannot be confirmed as the counting process, so it was left "
+              "alone and the record kept.\n"
+              "What to do: end pid %d in Task Manager and start the counter again (new versions "
+              "write exactly two lines); if you are sure nothing is running, you may delete daemon.pid."},
+    "stop.pid_gone": {"zh": "pid %d 对应的进程已经不存在，清掉残留的 pid 记录",
+                      "en": "Pid %d no longer exists; removed the stale pid record"},
+    "stop.untrusted": {
+        "zh": "pid %s 的记录不可信，且打不开这个进程（Win32 错误码 %d），无法确认它是否"
+              "存在；没有动任何进程，记录保留",
+        "en": "The record for pid %s is untrustworthy and the process cannot be opened "
+              "(Win32 error %d), so its existence is unconfirmed; nothing was touched and the "
+              "record was kept"},
+    "stop.no_perm": {
+        "zh": "没有权限访问 pid %d（Win32 错误码 5）：进程可能属于其他用户或"
+              "以管理员身份运行。无法确认身份，也没有动它，pid 文件保留。",
+        "en": "No permission to open pid %d (Win32 error 5): it may belong to another user or "
+              "run as administrator. Its identity is unconfirmed, nothing was touched and the "
+              "pid file was kept."},
+    "stop.open_fail": {
+        "zh": "打不开 pid %d（Win32 错误码 %d），无法确认身份；没有动它，pid 文件保留",
+        "en": "Cannot open pid %d (Win32 error %d), so its identity is unconfirmed; nothing was "
+              "touched and the pid file was kept"},
+    "stop.foreign": {
+        "zh": "pid %d 现在被别的进程占用了（不是统计进程），没有动它，"
+              "清掉过期的 pid 记录",
+        "en": "Pid %d is now used by another process (not ours); it was left alone and the "
+              "stale pid record was removed"},
+    "stop.unknown": {
+        "zh": "无法确认 pid %d 是不是统计进程（读取失败）；没有动任何进程，"
+              "pid 文件保留。可以用任务管理器看一下这个 pid，或稍后重试。",
+        "en": "Cannot confirm that pid %d is the counting process (read failed); nothing was "
+              "touched and the pid file was kept. Check that pid in Task Manager, or retry later."},
+    "stop.term_fail": {
+        "zh": "结束进程失败（Win32 错误码 %d）；pid 文件保留，可以重试一次，"
+              "或用任务管理器手动结束 pid %d",
+        "en": "Ending the process failed (Win32 error %d); the pid file was kept — retry once, "
+              "or end pid %d manually in Task Manager"},
+    "stop.ok": {"zh": "已停止统计：pid %d", "en": "Stopped: pid %d"},
+    "stop.timeout": {
+        "zh": "已经请求结束，但 pid %d 在 %s 秒内还没退出；无法确认已停止，"
+              "pid 文件保留，稍后再试一次",
+        "en": "Exit was requested but pid %d had not exited within %s seconds; stopping is "
+              "unconfirmed, the pid file was kept — try again later"},
+    "stop.wait_err": {
+        "zh": "等待 pid %d 退出时出错（返回码 %d），无法确认已停止；pid 文件保留",
+        "en": "Error while waiting for pid %d to exit (code %d); stopping is unconfirmed and "
+              "the pid file was kept"},
+}
+
+# 隐私说明：security_r1_test 会按名字找这个常量，所以保留原名，值改成多语言。
+PRIVACY_NOTICE_TEXT = {
+    "zh": "打字统计只做三件事：数你按了多少次键、按了多少次退格、每个小时按了多少次。\n\n"
+          "默认还会记下前台程序的 exe 名（比如 chrome.exe），用来告诉你主要在哪儿打字；"
+          "这个可以在主界面关掉，关掉后不再采集。\n\n"
+          "不记录你打了什么字，不记录窗口标题，不联网，不上传，不读剪贴板。"
+          "全部数据只存在本机数据目录里的 stats.json 和 error.log 里，随时可以整个删掉。\n\n"
+          "不想保留程序名，可以在主界面取消勾选「记录前台程序名」；"
+          "历史里的程序名可以用 --forget-apps 清除。",
+    "en": "TypeCount does exactly three things: it counts how many keys you press, how many "
+          "backspaces you press, and how many keys you press in each hour of the day.\n\n"
+          "By default it also records the exe name of the foreground app (for example chrome.exe) "
+          "so it can tell you where you type the most. You can turn that off in the main window; "
+          "once off, it is no longer collected.\n\n"
+          "It never records what you type, never records window titles, never goes online, never "
+          "uploads anything and never reads the clipboard. Everything stays in stats.json and "
+          "error.log inside the local data folder, and you can delete the whole folder at any time.\n\n"
+          "If you would rather not keep app names, untick \"Record foreground app names\" in the "
+          "main window; older app names can be erased with --forget-apps.",
+}
+
+
+def L(key, **kw):
+    """取当前语言的一句文案。缺语言时退回中文，缺 key 时把 key 原样吐出来，方便发现漏翻。"""
+    row = STR.get(key)
+    if not row:
+        return key
+    s = row.get(LANG[0]) or row.get("zh") or key
+    if kw:
+        try:
+            return s % kw
+        except (TypeError, ValueError):
+            return s
+    return s
+
+
+def detect_system_language():
+    """看 Windows 界面语言：中文（含繁体、香港、新加坡）→ zh，其余 → en。"""
+    try:
+        langid = kernel32.GetUserDefaultUILanguage()
+        return "zh" if (langid & 0xFF) == 0x04 else "en"
+    except Exception:
+        return "en"
+
+
+def resolve_language(settings=None):
+    """优先级：环境变量 TYPECOUNT_LANG > settings.json 的 language > 系统界面语言。"""
+    env = (os.environ.get("TYPECOUNT_LANG") or "").strip().lower()
+    if env in LANGS:
+        return env
+    if env in ("zh-cn", "zh_cn", "zh-hans", "zh-hant", "zh-tw", "chinese", "cn"):
+        return "zh"
+    if env in ("en-us", "en_us", "english"):
+        return "en"
+    if env:
+        return "en"
+    if settings is None:
+        try:
+            settings = load_settings()
+        except Exception:
+            settings = {}
+    want = str(settings.get("language") or "auto").strip().lower()
+    if want in LANGS:
+        return want
+    return detect_system_language()
+
+
+def set_language(code=None):
+    """定下当前语言；code 为空就按优先级自己算。返回最终语言码。"""
+    if code is None:
+        code = resolve_language()
+    LANG[0] = code if code in LANGS else "en"
+    return LANG[0]
+
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -148,19 +426,12 @@ PRIVACY_NOTICE_VERSION = 1
 # privacy_notice_version=0 表示这次构建还没给用户看过隐私说明。
 DEFAULT_SETTINGS = {"settings_version": SETTINGS_VERSION,
                     "collect_apps": True,
-                    "privacy_notice_version": 0}
+                    "privacy_notice_version": 0,
+                    # "auto" 跟系统界面语言走；也可以钉成 "zh" / "en"
+                    "language": "auto"}
 _SETTINGS_CACHE = [None]
 # 这次设置是从哪儿读来的："file" / "backup" / "default"(首次) / "corrupt"(坏且无备份)
 SETTINGS_LOAD_SOURCE = ["unloaded"]
-
-PRIVACY_NOTICE_TEXT = (
-    "TypeCount 只统计按键次数，不记录任何字符内容。\n\n"
-    "· 会记录：按键次数、退格次数、每小时分布、活跃时长\n"
-    "· 可选记录：前台程序的可执行文件名（例如 chrome），用来显示「在哪个程序里打得多」\n"
-    "· 不记录：输入的文字、窗口标题、剪贴板、密码\n"
-    "· 不联网：所有数据只存在本机的数据目录\n\n"
-    "不想保留程序名，可以在主界面取消勾选「记录前台程序名」；"
-    "历史里的程序名可以用 --forget-apps 清除。")
 
 
 def _handle_created_epoch(h):
@@ -1007,6 +1278,10 @@ def _clean_settings(raw):
                                               0, 10 ** 6)
     out["settings_version"] = _safe_int(raw.get("settings_version", SETTINGS_VERSION),
                                         0, 10 ** 6)
+    lang = raw.get("language", "auto")
+    if not isinstance(lang, str) or lang.strip().lower() not in ("auto",) + LANGS:
+        lang = "auto"
+    out["language"] = lang.strip().lower()
     return out
 
 
@@ -1226,6 +1501,21 @@ ST_TEXT = {
     ST_QUIT: "正在退出",
 }
 
+# 界面上的状态文字按当前语言取；ST_TEXT 保留中文原样，测试和老代码都还认它
+ST_KEY = {
+    ST_INIT: "state.init",
+    ST_LISTEN: "state.listening",
+    ST_PAUSED: "state.paused",
+    ST_ERROR: "state.error",
+    ST_QUIT: "state.quitting",
+}
+
+
+def state_text(state):
+    """当前语言下的状态名；认不出的状态原样返回，别把它吞成空串。"""
+    key = ST_KEY.get(state)
+    return L(key) if key else str(state)
+
 
 class ListenerState(object):
     """监听状态的唯一真相，暂停/恢复/异常都走这里。
@@ -1443,7 +1733,7 @@ FONT = "Microsoft YaHei UI"
 
 def human(n):
     if n >= 10000:
-        return "%.1f 万" % (n / 10000.0)
+        return L("unit.wan") % (n / 10000.0)
     return "%d" % n
 
 
@@ -1451,15 +1741,15 @@ def fmt_dur(sec):
     sec = int(sec)
     h, m = sec // 3600, (sec % 3600) // 60
     if h:
-        return "%d 小时 %d 分" % (h, m)
+        return L("unit.hour_min") % (h, m)
     if m:
-        return "%d 分钟" % m
-    return "%d 秒" % sec
+        return L("unit.min") % m
+    return L("unit.sec") % sec
 
 
 def peak_range(hourly):
     if not any(hourly):
-        return "还没开始"
+        return L("unit.not_started")
     i = max(range(24), key=lambda k: hourly[k])
     return "%02d:00 - %02d:00" % (i, (i + 1) % 24)
 
@@ -1514,7 +1804,7 @@ def render_report(store, date_key=None, on_ready=None, parent=None):
         accent_hi = "#3f74e0"       # 主按钮悬停色
 
     root = tk.Toplevel(parent) if parent is not None else tk.Tk()
-    root.title("打字统计")
+    root.title(L("app.name"))
     if parent is None:
         apply_window_icon(root)
     root.configure(bg=bg)
@@ -1544,53 +1834,61 @@ def render_report(store, date_key=None, on_ready=None, parent=None):
 
     # ---------- 顶部 ----------
     d = dt.date.fromisoformat(date_key)
-    week = "一二三四五六日"[d.weekday()]
-    date_id = cv.create_text(24, 30, text="%d 月 %d 日" % (d.month, d.day),
+    if LANG[0] == "zh":
+        week = "周" + "一二三四五六日"[d.weekday()]
+        date_txt = L("report.date_md") % (d.month, d.day)
+    else:
+        week = d.strftime("%a")          # C locale，稳定出 Mon/Tue
+        date_txt = L("report.date_md") % (d.strftime("%b"), d.day)
+    date_id = cv.create_text(24, 30, text=date_txt,
                              anchor="w", fill=ink, font=(FONT, 17, "bold"))
     dbox = cv.bbox(date_id)
-    cv.create_text(dbox[2] + 10, 33, text="周" + week, anchor="w",
+    cv.create_text(dbox[2] + 10, 33, text=week, anchor="w",
                    fill=sub, font=(FONT, 10))
-    cv.create_text(W - 24, 32, text=time.strftime("%H:%M") + " 生成", anchor="e",
-                   fill=sub, font=(FONT, 9))
+    cv.create_text(W - 24, 32, text=L("report.generated") % time.strftime("%H:%M"),
+                   anchor="e", fill=sub, font=(FONT, 9))
 
     # ---------- 主数字卡 ----------
     hy0, hy1 = 54, 178
     shadow(x0, hy0, x1, hy1, 18)
     rrect(x0, hy0, x1, hy1, 18, fill=card, outline="")
 
-    cv.create_text(x0 + 20, hy0 + 24, text="今天一共打了", anchor="w",
+    cv.create_text(x0 + 20, hy0 + 24, text=L("report.today"), anchor="w",
                    fill=sub, font=(FONT, 10))
     num = cv.create_text(x0 + 20, hy0 + 70, text=human(day["keys"]), anchor="w",
                          fill=ink, font=(FONT, 42, "bold"))
     bx = cv.bbox(num)
-    cv.create_text(bx[2] + 10, hy0 + 82, text="次按键", anchor="w",
+    cv.create_text(bx[2] + 10, hy0 + 82, text=L("report.keys_unit"), anchor="w",
                    fill=sub, font=(FONT, 11))
 
     diff = day["keys"] - yday["keys"]
     if yday["keys"] > 0:
         if diff >= 0:
             pct = diff / float(yday["keys"]) * 100
-            cmp_txt = "▲ 比昨天多 %s（+%.0f%%）" % (human(diff), pct)
+            cmp_txt = L("report.cmp_up") % (human(diff), pct)
             cmp_fg, chip = green, ghost
         else:
             pct = -diff / float(yday["keys"]) * 100
-            cmp_txt = "▼ 比昨天少 %s（-%.0f%%）" % (human(-diff), pct)
+            cmp_txt = L("report.cmp_down") % (human(-diff), pct)
             cmp_fg, chip = orange, ghost
     else:
-        cmp_txt, cmp_fg, chip = "· 昨天没有记录", sub, ghost
+        cmp_txt, cmp_fg, chip = L("report.cmp_none"), sub, ghost
 
-    chip_w = 16 + len(cmp_txt) * 7
-    rrect(x0 + 20, hy0 + 100, x0 + 20 + chip_w, hy0 + 100 + 24, 12, fill=chip, outline="")
-    cv.create_text(x0 + 30, hy0 + 112, text=cmp_txt, anchor="w", fill=cmp_fg,
-                   font=(FONT, 9))
+    # 底板宽度按实测字形算，中英文都贴边；以前按字数估，英文会裁字
+    chip_txt = cv.create_text(x0 + 34, hy0 + 112, text=cmp_txt, anchor="w",
+                              fill=cmp_fg, font=(FONT, 9))
+    _tb = cv.bbox(chip_txt)
+    chip_bg = rrect(x0 + 20, hy0 + 100, _tb[2] + 12, hy0 + 124, 12,
+                    fill=chip, outline="")
+    cv.tag_lower(chip_bg, chip_txt)
 
     # ---------- 三宫格 ----------
     my0, my1 = 190, 272
     shadow(x0, my0, x1, my1, 16)
     rrect(x0, my0, x1, my1, 16, fill=card, outline="")
-    items = [("最忙时段", peak_range(day["hourly"])),
-             ("删除键", "%d 次" % day["backspace"]),
-             ("动着的时间", fmt_dur(day["active_seconds"]))]
+    items = [(L("report.peak"), peak_range(day["hourly"])),
+             (L("report.backspace"), L("report.times") % day["backspace"]),
+             (L("report.active"), fmt_dur(day["active_seconds"]))]
     span = (x1 - x0) / 3.0
     for i, (k, v) in enumerate(items):
         cx = x0 + span * (i + 0.5)
@@ -1606,13 +1904,14 @@ def render_report(store, date_key=None, on_ready=None, parent=None):
     cy0, cy1 = 284, 440
     shadow(x0, cy0, x1, cy1, 16)
     rrect(x0, cy0, x1, cy1, 16, fill=card, outline="")
-    cv.create_text(x0 + 20, cy0 + 24, text="全天分布", anchor="w", fill=ink,
+    cv.create_text(x0 + 20, cy0 + 24, text=L("report.hourly"), anchor="w", fill=ink,
                    font=(FONT, 10, "bold"))
     hourly = day["hourly"]
     mx = max(hourly) if any(hourly) else 1
     peak_i = max(range(24), key=lambda k: hourly[k]) if any(hourly) else -1
     if peak_i >= 0:
-        cv.create_text(x1 - 20, cy0 + 24, text="峰值 %s 次" % human(hourly[peak_i]),
+        cv.create_text(x1 - 20, cy0 + 24,
+                       text=L("report.hourly_peak") % human(hourly[peak_i]),
                        anchor="e", fill=hot, font=(FONT, 9))
 
     area_y0, area_y1 = cy0 + 44, cy1 - 34
@@ -1639,11 +1938,11 @@ def render_report(store, date_key=None, on_ready=None, parent=None):
     ay1 = ay0 + 56 + max(1, len(apps)) * row_h
     shadow(x0, ay0, x1, ay1, 16)
     rrect(x0, ay0, x1, ay1, 16, fill=card, outline="")
-    cv.create_text(x0 + 20, ay0 + 24, text="主要在哪儿打的", anchor="w", fill=ink,
+    cv.create_text(x0 + 20, ay0 + 24, text=L("report.apps"), anchor="w", fill=ink,
                    font=(FONT, 10, "bold"))
 
     if not apps:
-        cv.create_text(x0 + 20, ay0 + 60, text="还没有记录", anchor="w",
+        cv.create_text(x0 + 20, ay0 + 60, text=L("report.no_data"), anchor="w",
                        fill=sub, font=(FONT, 9))
     colors = [accent, hot, green, "#9a6bff"]
     total = max(1, day["keys"])
@@ -1680,17 +1979,17 @@ def render_report(store, date_key=None, on_ready=None, parent=None):
                            font=(FONT, 10), tags=(action, "hand"))
         return t
 
-    pill(24, 150, accent, "#ffffff", "知道了", "ok")
-    copy_label = pill(186, 150, card, ink, "复制文字版", "copy", outline=line)
+    pill(24, 150, accent, "#ffffff", L("report.ok"), "ok")
+    copy_label = pill(186, 150, card, ink, L("report.copy"), "copy", outline=line)
 
     def do_copy():
-        txt = ("%s 打字统计\n一共 %d 次按键，删除 %d 次\n最忙时段 %s\n动着的时间 %s\n"
-               % (date_key, day["keys"], day["backspace"],
-                  peak_range(day["hourly"]), fmt_dur(day["active_seconds"])))
+        txt = L("report.copy_body") % (date_key, day["keys"], day["backspace"],
+                                       peak_range(day["hourly"]),
+                                       fmt_dur(day["active_seconds"]))
         root.clipboard_clear()
         root.clipboard_append(txt)
-        cv.itemconfigure(copy_label, text="已复制")
-        root.after(1200, lambda: cv.itemconfigure(copy_label, text="复制文字版"))
+        cv.itemconfigure(copy_label, text=L("report.copied"))
+        root.after(1200, lambda: cv.itemconfigure(copy_label, text=L("report.copy")))
 
     # 关窗必须挪到事件派发之后：在画布 item 绑定里直接 destroy 顶层窗口，
     # Tcl 会在自己派发栈里踩已释放的画布结构，进程直接 panic
@@ -1701,7 +2000,7 @@ def render_report(store, date_key=None, on_ready=None, parent=None):
     cv.tag_bind("hand", "<Leave>", lambda e: cv.configure(cursor=""))
 
     cv.create_text(W / 2.0, note_y, anchor="center",
-                   text="含中英文、数字、标点、表情面板的全部按键",
+                   text=L("report.footer"),
                    fill=sub, font=(FONT, 8))
 
     # 鼠标移到按钮上有反馈，纯视觉；绑在动作标签上，所以移到字上一样会亮
@@ -1993,9 +2292,9 @@ class Tray(object):
     MENU_STATUS = 3
     MENU_QUIT = 4
 
-    def __init__(self, tip="打字统计", on_open=None, on_toggle=None,
+    def __init__(self, tip=None, on_open=None, on_toggle=None,
                  on_status=None, on_quit=None):
-        self.tip = tip
+        self.tip = tip if tip is not None else L("app.name")
         self.on_open = on_open
         self.on_toggle = on_toggle
         self.on_status = on_status
@@ -2062,7 +2361,7 @@ class Tray(object):
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
         nid.uCallbackMessage = WM_TRAY
         nid.hIcon = self.hicon_paused if self.paused else self.hicon_ok
-        nid.szTip = self.tip if not self.paused else self.tip + "（已暂停）"
+        nid.szTip = self.tip if not self.paused else self.tip + L("tray.paused_suffix")
         return nid
 
     # ---- 生命周期
@@ -2131,13 +2430,13 @@ class Tray(object):
     # ---- 菜单
     def _menu(self):
         h = user32.CreatePopupMenu()
-        user32.AppendMenuW(h, MF_STRING, self.MENU_OPEN, "打开主界面")
+        user32.AppendMenuW(h, MF_STRING, self.MENU_OPEN, L("tray.menu_open"))
         user32.AppendMenuW(h, MF_SEPARATOR, 0, None)
-        label = "恢复监听" if self.paused else "暂停监听"
+        label = L("tray.menu_resume") if self.paused else L("tray.menu_pause")
         user32.AppendMenuW(h, MF_STRING, self.MENU_TOGGLE, label)
-        user32.AppendMenuW(h, MF_STRING, self.MENU_STATUS, "查看当前监听状态")
+        user32.AppendMenuW(h, MF_STRING, self.MENU_STATUS, L("tray.menu_status"))
         user32.AppendMenuW(h, MF_SEPARATOR, 0, None)
-        user32.AppendMenuW(h, MF_STRING, self.MENU_QUIT, "退出程序")
+        user32.AppendMenuW(h, MF_STRING, self.MENU_QUIT, L("tray.menu_quit"))
         return h
 
     def _wndproc(self, hwnd, msg, wparam, lparam):
@@ -2177,7 +2476,7 @@ class Tray(object):
 
 def show_status_box(text):
     """托盘「查看当前监听状态」，用户主动点的，不算打扰。"""
-    threading.Thread(target=lambda: user32.MessageBoxW(None, text, "打字统计", 0x40),
+    threading.Thread(target=lambda: user32.MessageBoxW(None, text, L("app.name"), 0x40),
                      daemon=True).start()
 
 
@@ -2805,10 +3104,8 @@ class App(object):
             LISTENER.error("托盘或钩子初始化失败，错误码 %s" % HOOK_ERR[0])
             user32.MessageBoxW(
                 None,
-                "打字统计启动失败：托盘或键盘钩子没能初始化。\n\n"
-                "程序会安全退出，不会留下后台监听。\n"
-                "想只用后台统计、不要托盘，可以用 --headless 启动。",
-                "打字统计", 0x10)
+                L("msg.start_fail"),
+                L("app.name"), 0x10)
             self.safe_abort()
             return 2
 
@@ -2874,7 +3171,7 @@ class App(object):
                 self.show()
             return self.root
         self.root = tk.Tk()
-        self.root.title("打字统计")
+        self.root.title(L("app.name"))
         apply_window_icon(self.root)
         self.root.resizable(False, False)
         self.root.protocol("WM_DELETE_WINDOW", self.hide)
@@ -2918,43 +3215,86 @@ class App(object):
         wrap = tk.Frame(self.root, bg=card, padx=22, pady=18)
         wrap.pack(fill="both", expand=True, padx=10, pady=10)
 
-        tk.Label(wrap, text="打字统计", bg=card, fg=ink,
-                 font=(FONT, 14, "bold")).pack(anchor="w")
-        self.status_label = tk.Label(wrap, text="初始化中", bg=card, fg=ink,
+        # 标题左边，语言开关右边：点一下就是另一门语言
+        top = tk.Frame(wrap, bg=card)
+        top.pack(fill="x")
+        tk.Label(top, text=L("app.name"), bg=card, fg=ink,
+                 font=(FONT, 14, "bold")).pack(side="left")
+        self.lang_btn = tk.Button(top, text=L("ui.lang"), command=self.toggle_language,
+                                  font=(FONT, 8), relief="flat", bd=0, bg=card,
+                                  fg=sub, padx=4, pady=0, cursor="hand2",
+                                  activebackground=card, activeforeground=ink)
+        self.lang_btn.pack(side="right")
+
+        self.status_label = tk.Label(wrap, text=L("ui.starting"), bg=card, fg=ink,
                                      font=(FONT, 11))
         self.status_label.pack(anchor="w", pady=(10, 2))
         self.big_label = tk.Label(wrap, text="0", bg=card, fg=ink,
                                   font=(FONT, 30, "bold"))
         self.big_label.pack(anchor="w")
-        self.sub_label = tk.Label(wrap, text="次按键", bg=card, fg=sub,
+        self.sub_label = tk.Label(wrap, text=L("ui.unit_keys"), bg=card, fg=sub,
                                   font=(FONT, 9))
         self.sub_label.pack(anchor="w")
 
         row = tk.Frame(wrap, bg=card)
         row.pack(fill="x", pady=(14, 0))
-        self.toggle_btn = tk.Button(row, text="暂停监听", command=self.toggle,
+        self.toggle_btn = tk.Button(row, text=L("ui.pause"), command=self.toggle,
                                     font=(FONT, 9), relief="flat", bd=0,
                                     bg="#eef2f9", fg=ink, padx=14, pady=6,
                                     activebackground="#e2e8f4")
         self.toggle_btn.pack(side="left")
-        tk.Button(row, text="查看今天", command=self.show_report,
+        tk.Button(row, text=L("ui.today"), command=self.show_report,
                   font=(FONT, 9), relief="flat", bd=0, bg="#eef2f9", fg=ink,
                   padx=14, pady=6, activebackground="#e2e8f4").pack(side="left", padx=8)
-        tk.Button(row, text="退出", command=lambda: self.q.put("quit"),
+        tk.Button(row, text=L("ui.quit"), command=lambda: self.q.put("quit"),
                   font=(FONT, 9), relief="flat", bd=0, bg="#fdeaea", fg="#c62828",
                   padx=14, pady=6, activebackground="#fbdcdc").pack(side="left")
 
-        tk.Label(wrap, text="关掉这个窗口只是收进托盘，统计继续跑",
+        tk.Label(wrap, text=L("ui.hint"),
                  bg=card, fg=sub, font=(FONT, 8)).pack(anchor="w", pady=(14, 0))
         # v1.4.4 安全整改 M-3：应用名采集的界面开关，关掉就彻底不记程序名
         self.apps_var = tk.BooleanVar(master=self.root, value=apps_enabled())
         self.apps_chk = tk.Checkbutton(
-            wrap, text="记录前台程序名（只记 exe 名，不记窗口标题和输入内容）",
+            wrap, text=L("ui.apps_check"),
             variable=self.apps_var, command=self.on_toggle_apps,
             bg=card, fg=sub, font=(FONT, 8), anchor="w",
             activebackground=card, selectcolor=card, bd=0, highlightthickness=0)
         self.apps_chk.pack(anchor="w", pady=(6, 0))
         self.refresh()
+
+    def rebuild(self):
+        """换个语言：整块界面重画一遍，比逐个改文字稳。统计逻辑一行不动。"""
+        if self.root is None:
+            return
+        try:
+            for w in self.root.winfo_children():
+                w.destroy()
+            self.status_label = None
+            self.big_label = None
+            self.sub_label = None
+            self.toggle_btn = None
+            self.apps_chk = None
+            self.apps_var = None
+            self.lang_btn = None
+            self.root.title(L("app.name"))
+            self._build()
+        except Exception:
+            log_error()
+
+    def toggle_language(self):
+        """中英互换。语言记进 settings.json，下次启动还是这门语言。"""
+        new = "en" if LANG[0] == "zh" else "zh"
+        try:
+            s = load_settings()
+            s["language"] = new
+            save_settings(s)          # 写不进去就只影响这一次，界面照样切
+        except Exception:
+            log_error()
+        set_language(new)
+        if self.tray is not None:
+            self.tray.tip = L("app.name")
+            self.tray.set_paused(LISTENER.get() == ST_PAUSED)   # 顺手刷新托盘提示
+        self.rebuild()
 
     def hide(self):
         if self.root is None:
@@ -2989,9 +3329,8 @@ class App(object):
             try:
                 from tkinter import messagebox
                 messagebox.showwarning(
-                    "设置没保存",
-                    "这个开关没能写进磁盘，已恢复成原来的状态。\n"
-                    "可能是磁盘满或数据目录不可写，稍后再试。",
+                    L("ui.settings_fail_title"),
+                    L("ui.settings_fail_body"),
                     parent=self.root)
             except Exception:
                 pass                      # 弹不出来也不影响回退结果
@@ -3007,7 +3346,7 @@ class App(object):
             return False
         try:
             from tkinter import messagebox
-            messagebox.showinfo("打字统计 · 隐私说明", PRIVACY_NOTICE_TEXT,
+            messagebox.showinfo(L("ui.privacy_title"), PRIVACY_NOTICE_TEXT[LANG[0]],
                                 parent=self.root)
         except Exception:
             log_error()
@@ -3017,26 +3356,26 @@ class App(object):
 
     def status_text(self):
         state, dropped, seen = LISTENER.snapshot()
-        text = ST_TEXT.get(state, state)
+        text = state_text(state)
         if state == ST_PAUSED:
-            text += "，暂停期间已忽略 %d 次按键（不算丢失）" % dropped
-        return "当前状态：%s" % text
+            text += L("status.paused_dropped") % dropped
+        return L("status.current") % text
 
     def refresh(self):
         state = LISTENER.get()
         fg, _bg = STATUS_COLORS.get(state, ("#101216", "#ffffff"))
-        label = {"● " + ST_TEXT.get(state, state)}
+        label = {"● " + state_text(state)}
         if self.status_label is not None:
-            self.status_label.configure(text="● " + ST_TEXT.get(state, state), fg=fg)
+            self.status_label.configure(text="● " + state_text(state), fg=fg)
         with self.store.lock:
             day = self.store.day()
             keys, back = day["keys"], day["backspace"]
         if self.big_label is not None:
             self.big_label.configure(text="%d" % keys)
-            self.sub_label.configure(text="次按键 · 删除 %d 次" % back)
+            self.sub_label.configure(text=L("ui.sub_count") % back)
         if self.toggle_btn is not None:
             paused = state == ST_PAUSED
-            self.toggle_btn.configure(text="恢复监听" if paused else "暂停监听",
+            self.toggle_btn.configure(text=L("ui.resume") if paused else L("ui.pause"),
                                       bg="#fff4e2" if paused else "#eef2f9")
         self._shown_state = state
         return label
@@ -3160,14 +3499,12 @@ def run_app():
         # 现在明确区分「同一会话已有实例」和「另一个登录会话已有实例」。
         reason = INSTANCE_FAIL_REASON[0]
         log_error("已有实例在运行（%s），本次不启动" % (reason or "unknown"))
-        text = ("打字统计已经在运行了，不会重复启动。\n\n"
+        text = (L("msg.already_running")
                 if reason != "other-session" else
-                "打字统计已经在另一个登录会话里运行了。\n\n"
-                "两个实例同时写一份统计数据会互相覆盖，所以这次不启动。\n")
+                L("msg.other_session"))
         try:
-            user32.MessageBoxW(None, text + "如果托盘里看不到图标，可以用任务管理器"
-                                          "确认一下，或先执行 --stop 再启动。",
-                               "打字统计", 0x40)
+            user32.MessageBoxW(None, text + L("msg.running_hint"),
+                               L("app.name"), 0x40)
         except Exception:
             pass
         return 0
@@ -3222,7 +3559,7 @@ def install_startup(here=None, startup_dir=None):
         "$l.Arguments = %s" % _ps_quote(args),
         "$l.WorkingDirectory = %s" % _ps_quote(here),
         "$l.WindowStyle = 7",
-        "$l.Description = '打字统计'",
+        "$l.Description = %s" % _ps_quote(L("app.name")),
         "$l.Save()",
         "",
     ])
@@ -3288,8 +3625,7 @@ def stop_daemon(timeout=5.0):
         return _stop_daemon(timeout)
     except Exception:
         log_error("stop_daemon: 未预期异常，已中止，未确认结束任何进程")
-        print("停止操作遇到未预期的错误（已记录到 error.log）。没有结束任何进程，"
-              "pid 文件保留；可以重试一次，或用任务管理器按 pid 手动处理。")
+        print(L("stop.unexpected"))
         return 3
 
 
@@ -3311,16 +3647,12 @@ def _stop_daemon(timeout=5.0):
     rec = read_pid_record()
     state, pid, created = rec["state"], rec["pid"], rec["created"]
     if state == PID_MISSING:
-        print("没有在跑：找不到 pid 记录")
+        print(L("stop.no_pid"))
         return 0
     if state == PID_INVALID and not pid:
         # 文件坏了，连 pid 都没解出来：什么都不做，也不猜
         log_error("stop_daemon: pid 记录损坏（读不出有效 pid），未执行任何操作")
-        print("daemon.pid 的内容已经损坏（空文件、不是数字、负数 PID 或读取失败），"
-              "读不出有效的进程号。没有结束任何进程，这份记录原样保留。\n"
-              "处理办法：确认后台统计没在跑之后，直接删除 daemon.pid，再重新启动一次"
-              "后台统计；如果后台统计还在跑，请用任务管理器按名字结束 python.exe / "
-              "pythonw.exe 对应的统计进程。")
+        print(L("stop.rec_corrupt"))
         return 2
     if state in (PID_LEGACY, PID_INVALID):
         # 先进去看一眼进程还在不在：87 说明 pid 已经空了，残留记录可以直接清
@@ -3330,21 +3662,14 @@ def _stop_daemon(timeout=5.0):
             if state == PID_LEGACY:
                 log_error("stop_daemon: pid=%d 的记录是旧格式（无创建时间），"
                           "无法确认身份，未动进程" % pid)
-                print("pid %d 的记录是旧格式（只有 pid、没有创建时间）。pid 会被系统"
-                      "复用，只凭 pid 和脚本路径没法确认它是不是统计进程，所以没有动"
-                      "它，记录保留。\n处理办法：用任务管理器结束 pid %d 后重新启动一次"
-                      "后台统计（新版会把记录写成两行）；确认没有后台统计在跑时，也可以"
-                      "删除 daemon.pid。" % (pid, pid))
+                print(L("stop.legacy") % (pid, pid))
             else:
                 log_error("stop_daemon: pid=%d 的记录格式不合规（多余行/空行/创建时间非法），"
                           "无法确认身份，未动进程" % pid)
-                print("pid %d 的记录格式不合规（多余行、空行、或创建时间非法）。无法确认它"
-                      "是不是统计进程，没有动它，记录保留。\n处理办法：用任务管理器结束 "
-                      "pid %d 后重新启动一次后台统计（新版会写入严格两行）；确认没有后台"
-                      "统计在跑时，也可以删除 daemon.pid。" % (pid, pid))
+                print(L("stop.bad_format") % (pid, pid))
             return 1
         if err == ERROR_INVALID_PARAMETER:
-            print("pid %d 对应的进程已经不存在，清掉残留的 pid 记录" % pid)
+            print(L("stop.pid_gone") % pid)
             try:
                 os.remove(PID_FILE)
             except OSError:
@@ -3352,13 +3677,12 @@ def _stop_daemon(timeout=5.0):
             return 0
         log_error("stop_daemon: 旧/非法记录 pid=%s 打开失败 err=%d，未清理记录"
                   % (pid, err))
-        print("pid %s 的记录不可信，且打不开这个进程（Win32 错误码 %d），无法确认它是否"
-              "存在；没有动任何进程，记录保留" % (pid, err))
+        print(L("stop.untrusted") % (pid, err))
         return 1
     h, err = _open_daemon(pid)
     if not h:
         if err == ERROR_INVALID_PARAMETER:
-            print("pid %d 对应的进程已经不存在，清掉残留的 pid 记录" % pid)
+            print(L("stop.pid_gone") % pid)
             try:
                 os.remove(PID_FILE)
             except OSError:
@@ -3366,18 +3690,15 @@ def _stop_daemon(timeout=5.0):
             return 0
         if err == ERROR_ACCESS_DENIED:
             log_error("stop_daemon: OpenProcess 权限不足 pid=%d" % pid)
-            print("没有权限访问 pid %d（Win32 错误码 5）：进程可能属于其他用户或"
-                  "以管理员身份运行。无法确认身份，也没有动它，pid 文件保留。" % pid)
+            print(L("stop.no_perm") % pid)
             return 1
         log_error("stop_daemon: OpenProcess 失败 pid=%d err=%d" % (pid, err))
-        print("打不开 pid %d（Win32 错误码 %d），无法确认身份；没有动它，pid 文件保留"
-              % (pid, err))
+        print(L("stop.open_fail") % (pid, err))
         return 1
     try:
         state = classify_handle(h, pid, created)
         if state == NOT_OURS:
-            print("pid %d 现在被别的进程占用了（不是统计进程），没有动它，"
-                  "清掉过期的 pid 记录" % pid)
+            print(L("stop.foreign") % pid)
             try:
                 os.remove(PID_FILE)
             except OSError:
@@ -3385,14 +3706,12 @@ def _stop_daemon(timeout=5.0):
             return 0
         if state == UNKNOWN:
             log_error("stop_daemon: 无法确认 pid=%d 的身份（读取失败），未动进程" % pid)
-            print("无法确认 pid %d 是不是统计进程（读取失败）；没有动任何进程，"
-                  "pid 文件保留。可以用任务管理器看一下这个 pid，或稍后重试。" % pid)
+            print(L("stop.unknown") % pid)
             return 1
         ok, terr = _terminate(h)
         if not ok:
             log_error("stop_daemon: TerminateProcess 失败 pid=%d err=%d" % (pid, terr))
-            print("结束进程失败（Win32 错误码 %d）；pid 文件保留，可以重试一次，"
-                  "或用任务管理器手动结束 pid %d" % (terr, pid))
+            print(L("stop.term_fail") % (terr, pid))
             return 1
         rc = _wait_handle_exit(h, timeout)
     finally:
@@ -3402,16 +3721,14 @@ def _stop_daemon(timeout=5.0):
             os.remove(PID_FILE)
         except OSError:
             pass
-        print("已停止统计：pid %d" % pid)
+        print(L("stop.ok") % pid)
         return 0
     if rc == WAIT_TIMEOUT:
         log_error("stop_daemon: 已请求结束但 pid=%d %s 秒内未退出" % (pid, timeout))
-        print("已经请求结束，但 pid %d 在 %s 秒内还没退出；无法确认已停止，"
-              "pid 文件保留，稍后再试一次" % (pid, timeout))
+        print(L("stop.timeout") % (pid, timeout))
         return 1
     log_error("stop_daemon: WaitForSingleObject 失败 pid=%d rc=%d" % (pid, rc))
-    print("等待 pid %d 退出时出错（返回码 %d），无法确认已停止；pid 文件保留"
-          % (pid, rc))
+    print(L("stop.wait_err") % (pid, rc))
     return 1
 
 
@@ -3427,13 +3744,13 @@ def main():
     if "--stats" in args:
         s = Store()
         d = s.day()
-        print("日期:", today_key())
-        print("按键:", d["keys"])
-        print("退格:", d["backspace"])
-        print("活跃秒:", round(d["active_seconds"], 1))
-        print("最忙时段:", peak_range(d["hourly"]))
-        print("应用:", sorted(d["apps"].items(), key=lambda kv: -kv[1])[:5])
-        print("已经弹过报告:", d["report_shown"])
+        print(L("cli.date"), today_key())
+        print(L("cli.keys"), d["keys"])
+        print(L("cli.backspace"), d["backspace"])
+        print(L("cli.active"), round(d["active_seconds"], 1))
+        print(L("cli.peak"), peak_range(d["hourly"]))
+        print(L("cli.apps"), sorted(d["apps"].items(), key=lambda kv: -kv[1])[:5])
+        print(L("cli.report_shown"), d["report_shown"])
         return
     if "--install" in args:
         print(install_startup())
@@ -3444,13 +3761,13 @@ def main():
         go = "--yes" in args
         days, entries = s.forget_apps(dry_run=not go)
         if not entries:
-            print("历史统计里没有应用名数据，没有需要删的")
+            print(L("cli.forget_none"))
             return
         if go:
-            print("已删除 %d 天里的 %d 条应用名统计；按键、退格、时段数据未改动" % (days, entries))
+            print(L("cli.forget_done") % (days, entries))
         else:
-            print("将会删除 %d 天里的 %d 条应用名统计（按键、退格、时段不受影响）" % (days, entries))
-            print("确认清除请再执行一次并加 --yes：python typecount.py --forget-apps --yes")
+            print(L("cli.forget_dry") % (days, entries))
+            print(L("cli.forget_confirm"))
         return
     if "--stop" in args:
         sys.exit(stop_daemon())
@@ -3468,6 +3785,8 @@ def main():
 
 # 启动时读一次设置，钩子回调里只查缓存，绝不触发磁盘 IO
 load_settings()
+# 设置读完才知道用户想用哪门语言，这时把当前语言定下来
+set_language()
 
 
 if __name__ == "__main__":

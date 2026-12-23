@@ -1,5 +1,7 @@
 # 安装 TypeCount（一步一步）
 
+**中文** · [English](INSTALL.en.md)
+
 本文写给**完全不想碰命令行**的人。全程鼠标操作，大约 2 分钟。
 
 ---
@@ -112,3 +114,4 @@ Get-FileHash .\TypeCount_Setup.exe -Algorithm SHA256
 - 不想统计了：托盘右键 → 暂停；想彻底停：托盘右键 → 退出程序
 - 想换个版本：见 [docs/UPGRADE.md](UPGRADE.md)
 - 想卸载：见 [docs/UNINSTALL.md](UNINSTALL.md)
+- 想换界面语言：主界面右上角的小按钮点一下就行；安装向导本身跟 Windows 显示语言走

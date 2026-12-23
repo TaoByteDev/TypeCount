@@ -3,7 +3,7 @@
 ; 不联网、不加自更新、不写安装目录里的统计数据。
 
 #define MyAppName "TypeCount"
-#define MyAppVersion "1.4.8"
+#define MyAppVersion "1.5.0"
 #define MyAppPublisher "TaoByteDev"
 #define MyAppExeName "TypeCount.exe"
 
@@ -39,13 +39,29 @@ SetupLogging=yes
 ; 不改系统级设置，不申请提权
 ChangesAssociations=no
 ChangesEnvironment=no
+; 装了两门语言，但不要弹语言选择框：按系统语言自动挑，和程序里 language=auto 一致
+ShowLanguageDialog=no
 
 [Languages]
 Name: "chinesesimplified"; MessagesFile: "languages\ChineseSimplified.isl"
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+; 界面上的自定义文案，两种语言各一份，用 {cm:Key} 引用
+[CustomMessages]
+chinesesimplified.TaskGroup=附加任务：
+chinesesimplified.TaskDesktopIcon=创建桌面快捷方式
+chinesesimplified.TaskAutostart=开机时自动启动（只在托盘里统计，不弹窗口）
+chinesesimplified.UninstallIcon=卸载 TypeCount
+chinesesimplified.RunApp=立即启动 TypeCount
+english.TaskGroup=Additional tasks:
+english.TaskDesktopIcon=Create a desktop shortcut
+english.TaskAutostart=Start automatically at sign-in (counts in the tray, no window)
+english.UninstallIcon=Uninstall TypeCount
+english.RunApp=Launch TypeCount now
 
 [Tasks]
-Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务："; Flags: unchecked
-Name: "autostart"; Description: "开机时自动启动（只在托盘里统计，不弹窗口）"; GroupDescription: "附加任务："; Flags: unchecked
+Name: "desktopicon"; Description: "{cm:TaskDesktopIcon}"; GroupDescription: "{cm:TaskGroup}"; Flags: unchecked
+Name: "autostart"; Description: "{cm:TaskAutostart}"; GroupDescription: "{cm:TaskGroup}"; Flags: unchecked
 
 [Files]
 ; onedir 产物整目录装进去；不含源码、测试、工具、文档
@@ -59,12 +75,12 @@ Type: filesandordirs; Name: "{app}\_internal"
 
 [Icons]
 Name: "{group}\TypeCount"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
-Name: "{group}\卸载 TypeCount"; Filename: "{uninstallexe}"
+Name: "{group}\{cm:UninstallIcon}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\TypeCount"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Tasks: desktopicon
 Name: "{userstartup}\TypeCount"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\TypeCount_Start.vbs"""; WorkingDir: "{app}"; Tasks: autostart
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "立即启动 TypeCount"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:RunApp}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 ; 先让后台守护自己退出，避免卸载时文件被占用
@@ -73,6 +89,16 @@ Filename: "{app}\{#MyAppExeName}"; Parameters: "--stop"; Flags: runhidden waitun
 [Code]
 var
   RemoveUserData: Boolean;
+
+{ 安装界面上的人话走这里：英文装英文提示，其余按中文。
+  不用 [CustomMessages] 是因为这几段是多行文本，放 Pascal 里更好控。 }
+function Txt(const Zh, En: String): String;
+begin
+  if ActiveLanguage = 'english' then
+    Result := En
+  else
+    Result := Zh;
+end;
 
 function ExpectedDataDir(): String;
 begin
@@ -219,10 +245,14 @@ begin
   end;
 
   Answer := MsgBox(
-    'TypeCount 正在运行。' + #13#10 + #13#10 +
-    '安装或升级需要先关掉它，否则程序文件会被占用。' + #13#10 + #13#10 +
-    '点「是」：现在自动关闭并继续安装（统计数据不受影响）' + #13#10 +
-    '点「否」：退出安装，稍后自己关掉再装',
+    Txt('TypeCount 正在运行。' + #13#10 + #13#10 +
+        '安装或升级需要先关掉它，否则程序文件会被占用。' + #13#10 + #13#10 +
+        '点「是」：现在自动关闭并继续安装（统计数据不受影响）' + #13#10 +
+        '点「否」：退出安装，稍后自己关掉再装',
+        'TypeCount is running.' + #13#10 + #13#10 +
+        'Setup needs to close it first, otherwise the program files are locked.' + #13#10 + #13#10 +
+        'Yes: close it now and continue (your stats are not affected)' + #13#10 +
+        'No: quit Setup and close TypeCount yourself, then run Setup again'),
     mbConfirmation, MB_YESNO);
   if Answer <> IDYES then
   begin
@@ -233,8 +263,10 @@ begin
   StopTypeCount();
   Result := WaitTypeCountExit(15);
   if not Result then
-    MsgBox('TypeCount 没能自动关闭。' + #13#10 + #13#10 +
-      '请右键任务栏托盘里的 TypeCount 图标，选择「退出」，然后重新运行安装程序。',
+    MsgBox(Txt('TypeCount 没能自动关闭。' + #13#10 + #13#10 +
+             '请右键任务栏托盘里的 TypeCount 图标，选择「退出」，然后重新运行安装程序。',
+             'TypeCount could not be closed automatically.' + #13#10 + #13#10 +
+             'Right-click the TypeCount icon in the notification area, choose Quit, then run Setup again.'),
       mbError, MB_OK);
 end;
 
@@ -559,9 +591,12 @@ begin
   end;
 
   Answer := MsgBox(
-    '是否同时删除 TypeCount 的统计数据？' + #13#10 + #13#10 +
-    '统计数据位置：' + #13#10 + ExpectedDataDir() + #13#10 + #13#10 +
-    '选择「是」删除统计数据；选择「否」保留（默认保留，以后重装还能接着用）。',
+    Txt('是否同时删除 TypeCount 的统计数据？' + #13#10 + #13#10 +
+        '统计数据位置：' + #13#10 + ExpectedDataDir() + #13#10 + #13#10 +
+        '选择「是」删除统计数据；选择「否」保留（默认保留，以后重装还能接着用）。',
+        'Also delete TypeCount''s stats?' + #13#10 + #13#10 +
+        'Stats folder:' + #13#10 + ExpectedDataDir() + #13#10 + #13#10 +
+        'Yes deletes the stats; No keeps them (the default, so a later reinstall can pick up where you left off).'),
     mbConfirmation, MB_YESNO or MB_DEFBUTTON2);
   RemoveUserData := (Answer = IDYES);
 end;
