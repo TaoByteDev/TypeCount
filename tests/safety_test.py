@@ -91,9 +91,10 @@ def case_no_key_capture():
     banned = ["GetWindowText", "ToUnicode", "MapVirtualKey", "GetKeyboardState",
               "GetKeyNameText", "GetAsyncKeyState", "GetKeyboardLayout"]
     hits = [b for b in banned if b in text]
-    # vkCode 只能出现两次：结构体声明 + 传给 on_key
+    # vkCode 最多三处：结构体声明 + 按下分支交给重复过滤器 + 松开分支清状态。
+    # 三处都只是整数键码比较，不换字符、不查键盘布局（v1.5.1 起才有松开分支）
     uses = text.count("vkCode")
-    ok = not hits and uses <= 2
+    ok = not hits and uses <= 3
     check("3 no-key-capture", ok, "hits=%s vkCode_uses=%d" % (hits, uses))
 
 

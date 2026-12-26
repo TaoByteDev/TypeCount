@@ -71,6 +71,12 @@ The interface ships in **Chinese and English**.
 **Why is the number higher than my word count?**
 This counts **keypresses**, not words. Typing one Chinese character usually takes 3–6 presses (pinyin plus candidate selection).
 
+**If I hold a key down, does it count hundreds of times?**
+No. Holding a key makes Windows repeat "key down" dozens of times a second, but since v1.5.1 only a real release-and-press counts, so one long hold is 1 press.
+
+**Why is the Start menu or the IME missing from the app breakdown?**
+Those are Windows shell windows, not "where you were typing", so their keys still count toward the total but no app name is recorded.
+
 **I cannot find the tray icon.**
 Windows 11 may have tucked it into the "`^`" overflow on the taskbar. Drag it onto the taskbar to keep it visible.
 

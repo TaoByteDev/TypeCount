@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-打字统计 TypeCount  v1.5.0
+打字统计 TypeCount  v1.5.1
 ----------------
 后台静默监听全局按键（中文、英文、数字、符号、表情面板全都算），
 每 5 秒把增量落盘，每晚 22:00 弹出「今天打了多少」。
@@ -9,6 +9,9 @@
 
 v1.5.0 起界面支持中文 / English：默认跟系统界面语言走，也可以在主界面右上角
 一键切换，或用环境变量 TYPECOUNT_LANG=zh|en 钉死。
+
+v1.5.1：按住不放不再被系统自动重复灌成一大片数字；开始菜单、输入法这类
+Windows 外壳窗口不再占「程序」榜（按键总数照算）。
 
 用法：
     pythonw typecount.py            后台常驻
@@ -33,7 +36,7 @@ import threading
 import time
 import traceback
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 
 REPORT_HOUR = int(os.environ.get("TYPECOUNT_REPORT_HOUR", "22"))
 FLUSH_SEC = 5.0
@@ -322,6 +325,8 @@ kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 WH_KEYBOARD_LL = 13
 WM_KEYDOWN = 0x0100
 WM_SYSKEYDOWN = 0x0104
+WM_KEYUP = 0x0101
+WM_SYSKEYUP = 0x0105
 VK_BACK = 0x08
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
@@ -1455,7 +1460,10 @@ def stop_app_resolver(timeout=2.0):
 def app_label(exe):
     if not exe:
         return None
-    return APP_ALIAS.get(exe, exe[:-4] if exe.lower().endswith(".exe") else exe)
+    low = exe.lower()
+    if low in SHELL_NOISE:
+        return None                      # 外壳界面宿主，不算「在哪儿打的」
+    return APP_ALIAS.get(exe, exe[:-4] if low.endswith(".exe") else exe)
 
 
 def _resolve_app(hwnd):
@@ -1659,9 +1667,17 @@ def drain_hook_exc_log():
 
 def _hook_proc(nCode, wParam, lParam):
     try:
-        if nCode == 0 and (wParam == WM_KEYDOWN or wParam == WM_SYSKEYDOWN):
-            kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-            on_key(int(kb.vkCode))
+        if nCode == 0:
+            if wParam == WM_KEYDOWN or wParam == WM_SYSKEYDOWN:
+                kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                vk = int(kb.vkCode)
+                # 长按产生的自动重复不算新按键（v1.5.1）
+                if REPEAT_FILTER.key_down(vk, time.monotonic()):
+                    on_key(vk)
+            elif wParam == WM_KEYUP or wParam == WM_SYSKEYUP:
+                # 松开只是清状态，不计数；回调里依然只做整数运算
+                kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                REPEAT_FILTER.key_up(int(kb.vkCode))
     except Exception:
         HOOK_EXC[0] += 1
         HOOK_EXC_DIRTY[0] = 1
@@ -1686,6 +1702,57 @@ APP_ALIAS = {
     "Minecraft.Windows.exe": "我的世界",
     "java.exe": "我的世界",
 }
+
+# v1.5.1：这几个是 Windows 外壳自己的界面宿主，不是「你在哪儿打字」。
+# 以前它们会单独占一行（实测一天能刷到几千次），看着像在开始菜单里打了五千个字。
+# 现在只丢掉程序名归属，按键总数和小时分布照旧算。
+SHELL_NOISE = frozenset((
+    "startmenuexperiencehost.exe",
+    "shellexperiencehost.exe",
+    "searchhost.exe",
+    "shellhost.exe",
+    "textinputhost.exe",
+))
+
+
+class KeyRepeatFilter(object):
+    """按住不放时 Windows 会一直发 KEYDOWN（系统自动重复），那不是又按了一次。
+
+    v1.5.1：实测抓到过一小时 16381 次、其中 78% 落在桌面和开始菜单上——
+    就是某个键被按住（或卡住）在刷重复。这里按「键现在是按下状态」来判断：
+    KEYUP 之前再来 KEYDOWN，一律当自动重复丢掉；KEYUP 之后才算新的一次。
+
+    保险丝：某个键如果 30 秒内既没 KEYUP 也没新的 KEYDOWN（比如在别的会话里
+    松开、钩子漏了松开事件），标记作废，下一次按下照常计数——宁可多算一次，
+    也不能让一个键从此永远不计数。
+    """
+
+    STALE_SEC = 30.0
+    MAX_KEYS = 256
+
+    def __init__(self):
+        self.down = {}            # vk -> 最近一次按下时刻（monotonic）
+
+    def key_down(self, vk, now):
+        """返回 True 表示这次要算一次按键。"""
+        t = self.down.get(vk)
+        self.down[vk] = now
+        if len(self.down) > self.MAX_KEYS:
+            self.down.clear()
+            self.down[vk] = now
+            return True
+        if t is None:
+            return True
+        return (now - t) >= self.STALE_SEC
+
+    def key_up(self, vk):
+        self.down.pop(vk, None)
+
+    def reset(self):
+        self.down.clear()
+
+
+REPEAT_FILTER = KeyRepeatFilter()
 
 
 def flush_once(store):
@@ -2675,6 +2742,9 @@ def _install_hook_here():
         log_error("SetWindowsHookExW 失败 err=%d" % HOOK_ERR[0])
         return False
     HOOK_HANDLE[0] = h
+    # 新钩子接手时，按住状态一律作废：旧钩子可能漏了松开事件，
+    # 留着一堆「按下未松开」的键会让它们从此不计数
+    REPEAT_FILTER.reset()
     return True
 
 
@@ -2823,6 +2893,7 @@ def stop_hook(timeout=3.0):
         stuck = th is not None and th.is_alive()
         if not stuck:
             PUMP_THREAD[0] = None
+            REPEAT_FILTER.reset()      # 收工顺手清掉按住状态，下次装钩从干净状态起步
         return not stuck
 
 
