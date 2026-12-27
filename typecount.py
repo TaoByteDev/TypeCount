@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-打字统计 TypeCount  v1.5.1
+打字统计 TypeCount  v1.5.2
 ----------------
 后台静默监听全局按键（中文、英文、数字、符号、表情面板全都算），
 每 5 秒把增量落盘，每晚 22:00 弹出「今天打了多少」。
@@ -12,6 +12,10 @@ v1.5.0 起界面支持中文 / English：默认跟系统界面语言走，也可
 
 v1.5.1：按住不放不再被系统自动重复灌成一大片数字；开始菜单、输入法这类
 Windows 外壳窗口不再占「程序」榜（按键总数照算）。
+
+v1.5.2：钩子回调超过 200ms 就写一行日志（配合「收不到按键」那条，
+能判断卡顿是在本程序前面还是后面）；重装钩子的冷却从 5 分钟拉到 30 分钟，
+鼠标一动就误判重装的情况不再频繁发生。
 
 用法：
     pythonw typecount.py            后台常驻
@@ -36,7 +40,7 @@ import threading
 import time
 import traceback
 
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 
 REPORT_HOUR = int(os.environ.get("TYPECOUNT_REPORT_HOUR", "22"))
 FLUSH_SEC = 5.0
@@ -1654,6 +1658,15 @@ HOOK_ERR = [0]
 # 反而更容易被系统摘钩），只累计次数并置脏标记，由健康监控线程落日志。
 HOOK_EXC = [0]
 HOOK_EXC_DIRTY = [0]
+# v1.5.2：回调卡顿留痕。系统里要是有别的程序在键盘钩子链上卡住，
+# 用户的体感就是「打字有延迟」，而这事儿跟我们一点关系都没有——
+# 以前只能靠人肉猜，现在把「我们这一段花了多久」记进日志，
+# 下次再卡，日志里能直接看到是卡在我们前面（收不到事件）还是后面（这里记数）。
+HOOK_SLOW_SEC = 0.2
+HOOK_SLOW_LAST = [0.0]
+HOOK_SLOW_MAX = [0.0]
+HOOK_SLOW_N = [0]
+HOOK_SLOW_DIRTY = [0]
 
 
 def drain_hook_exc_log():
@@ -1665,7 +1678,19 @@ def drain_hook_exc_log():
     return True
 
 
+def drain_hook_slow_log():
+    """把回调里攒下的卡顿写成日志。只允许非回调线程调用。"""
+    if not HOOK_SLOW_DIRTY[0]:
+        return False
+    HOOK_SLOW_DIRTY[0] = 0
+    log_error("钩子回调变慢：最近一次 %.0f ms，累计 %d 次，最长 %.0f ms"
+              "（不是本程序的计数逻辑，是键盘钩子链上其他程序在拖）"
+              % (HOOK_SLOW_LAST[0] * 1000.0, HOOK_SLOW_N[0], HOOK_SLOW_MAX[0] * 1000.0))
+    return True
+
+
 def _hook_proc(nCode, wParam, lParam):
+    t0 = time.perf_counter()          # v1.5.2：量自己这一段花了多久
     try:
         if nCode == 0:
             if wParam == WM_KEYDOWN or wParam == WM_SYSKEYDOWN:
@@ -1681,7 +1706,16 @@ def _hook_proc(nCode, wParam, lParam):
     except Exception:
         HOOK_EXC[0] += 1
         HOOK_EXC_DIRTY[0] = 1
-    return user32.CallNextHookEx(None, nCode, wParam, lParam)
+    # CallNextHookEx 会把键盘事件交给链上更早装的那些钩子，它们卡，我们就在这儿等
+    r = user32.CallNextHookEx(None, nCode, wParam, lParam)
+    dt = time.perf_counter() - t0
+    if dt >= HOOK_SLOW_SEC:
+        HOOK_SLOW_LAST[0] = dt
+        HOOK_SLOW_N[0] += 1
+        if dt > HOOK_SLOW_MAX[0]:
+            HOOK_SLOW_MAX[0] = dt
+        HOOK_SLOW_DIRTY[0] = 1
+    return r
 
 
 APP_ALIAS = {
@@ -2900,7 +2934,7 @@ def stop_hook(timeout=3.0):
 # ---------------------------------------------------------------- 监听健康监控
 
 HOOK_STALL_SEC = 120.0          # 系统这段时间有输入，但我们一个键都没收到 → 可疑
-HOOK_REHOOK_COOLDOWN = 300.0    # 两次重装之间至少隔这么久，避免来回折腾
+HOOK_REHOOK_COOLDOWN = 1800.0   # 两次重装之间至少隔这么久（v1.5.2：300→1800，鼠标-only 的误判别老折腾）
 HEALTH_INTERVAL = 10.0
 HOOK_CONFIRM_TICKS = 2          # 连续这么多轮都可疑才真重装，压掉鼠标-only 的误判
 HEALTH_STOP = threading.Event()
@@ -2959,6 +2993,7 @@ def health_tick(now=None):
     if HOOK_CLOSING[0]:
         return "none"
     drain_hook_exc_log()
+    drain_hook_slow_log()
 
     tick = _system_input_tick()
     seen = LISTENER.counters()["seen"]

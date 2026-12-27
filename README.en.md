@@ -77,6 +77,9 @@ No. Holding a key makes Windows repeat "key down" dozens of times a second, but 
 **Why is the Start menu or the IME missing from the app breakdown?**
 Those are Windows shell windows, not "where you were typing", so their keys still count toward the total but no app name is recorded.
 
+**Typing feels laggy. Is it this app?**
+Usually not — it only waits for Windows to hand it each key. To check, open `%LOCALAPPDATA%\TypeCount\error.log`. Lines saying "钩子回调变慢" (hook callback slowed) or "钩子长时间收不到按键" (no keys received for a long time) mean another program's keyboard hook is dragging; TypeCount is simply queued behind it. Those lines exist so you have evidence to chase the real culprit.
+
 **I cannot find the tray icon.**
 Windows 11 may have tucked it into the "`^`" overflow on the taskbar. Drag it onto the taskbar to keep it visible.
 

@@ -307,9 +307,10 @@ def case_hook_health():
     # 冷却期内：不动
     check("decide-cooldown", tc.decide_hook_action(
         now, now - 999, 10, 10, 900, 500, now - 10) == "none")
-    # 系统有输入、我们没计数、过了冷却：重装
+    # 系统有输入、我们没计数、过了冷却：重装（冷却长度跟着常量走，v1.5.2 起是 30 分钟）
     check("decide-rehook", tc.decide_hook_action(
-        now, now - 999, 10, 10, 900, 500, now - 999) == "rehook")
+        now, now - 999, 10, 10, 900, 500,
+        now - tc.HOOK_REHOOK_COOLDOWN - 1) == "rehook")
 
     # 心跳判定：给一个不存在的线程号，两 ping 都失败 → 判死并回调
     _reset_runtime()
