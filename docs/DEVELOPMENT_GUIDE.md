@@ -47,35 +47,41 @@
   2. `packaging/installer.iss` 的 `#define MyAppVersion`
   3. `packaging/version_info.txt` 的 `filevers` / `prodvers` / `FileVersion` / `ProductVersion`
 
-### 3.1 本机 git 的特殊情况（必须知道）
+### 3.1 Git 锁文件怎么处理（安全规程）
 
-2026-12-20 起，工作副本 `.git` 里有四个 0 字节僵尸锁：`index.lock`、`HEAD.lock`、`packed-refs.lock`、`AUTO_MERGE.lock`。`Remove-Item` 报成功但文件还在，`Get-Process *git*` 也没有进程——是句柄被占。
+**铁律：不许直接写 `.git` 内部文件，不许覆盖索引，不许手工拼 ref。**
 
-后果：`git commit` 报 `cannot lock ref 'HEAD'`，`git update-ref` 同样被挡。
+如果 `git status` / `git commit` 报 `cannot lock ref` 或 `Unable to create '.../index.lock'`，按这个顺序走：
 
-**首选处理**：重启机器后再删一次，多数情况能清掉。清掉之前若要提交，只能绕行：
+1. **先确认没有 Git 操作正在跑**
+   ```powershell
+   Get-Process git, git-remote-https, git-credential-manager, git-lfs -ErrorAction SilentlyContinue
+   ```
+   有进程就先等它自己结束，不要杀。
+2. **看锁文件本身**（大小、时间、看是谁留下的）
+   ```powershell
+   Get-Item .git\*.lock -ErrorAction SilentlyContinue | Select-Object Name, Length, CreationTime, LastWriteTime
+   ```
+3. **先保住未提交的改动**：`git stash push -u -m "before-lock-fix"`（能 stash 就 stash；stash 也被锁挡就先把改动另存一份）。
+4. **按顺序尝试**（从严到宽，前一步不行才走下一步）：
+   1. 关掉可能持锁的 GUI 工具：VS Code、GitHub Desktop、文件管理器预览窗格。
+   2. **重启机器**，重启后 `git status` 验证。绝大多数情况到此结束。
+   3. 管理员 PowerShell 用 Sysinternals `handle64.exe .git\index.lock` 查持有者；确认是本项目自己的进程后再结束它。
+5. **以上都不行 → 新建干净克隆**，在原工作区原样不动的前提下继续工作：
+   ```powershell
+   git clone https://github.com/TaoByteDev/TypeCount.git D:\TypeCountWork\repo-clean
+   cd D:\TypeCountWork\repo-clean
+   git switch -c fix/<任务名>
+   ```
+   干净克隆里正常 `git add` / `git commit` / `git push`。原工作区交给负责人处理（合并、备份或删除由他决定）。
+6. **禁止事项**（2026-12-27 已从本文档删除旧方案，别再照抄）：
+   - 直写 `.git\refs\heads\<branch>` 伪造分支指向
+   - 直写 `.git\HEAD`
+   - 用 `GIT_INDEX_FILE` 造提交后把临时索引 `Copy-Item` 覆盖 `.git\index`
+   - `git update-ref --no-deref` 硬写、`Remove-Item .git\*.lock -Force` 盲删
+   - 删掉 `.git` 重新 `init`
 
-```powershell
-# 1) 用临时索引
-$env:GIT_INDEX_FILE="$env:TEMP\mig_index"
-git read-tree HEAD
-git add <显式路径>            # 不要 git add -A
-git write-tree                # 得到 tree sha
-
-# 2) 生成 commit
-git commit-tree <tree> -p <parent_sha> -F <msg文件>   # 得到 commit sha
-
-# 3) 直写 ref（当前分支）
-$enc = New-Object System.Text.UTF8Encoding($false)
-[System.IO.File]::WriteAllText(".git\refs\heads\<branch>", $sha+"`n", $enc)
-
-# 4) 收尾：把临时索引落回 .git\index，清环境变量
-git read-tree HEAD
-Copy-Item "$env:TEMP\mig_index" ".git\index" -Force
-Remove-Item Env:\GIT_INDEX_FILE
-```
-
-新建分支同理：直写 `.git\refs\heads\<name>` + 直写 `.git\HEAD`（内容 `ref: refs/heads/<name>`）。
+   这些做法会悄悄改坏仓库状态，且真出问题时无法审计。
 
 ## 4. 测试规范
 

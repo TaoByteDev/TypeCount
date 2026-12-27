@@ -76,10 +76,10 @@
 - 现状：真机只跑源码版；安装版验证到"能启动、界面在"为止。
 - 利息：打包差异导致的计数异常发现不了。
 
-### D15. 工作副本 `.git` 有 4 个僵尸锁
-- 现状：`index.lock` / `HEAD.lock` / `packed-refs.lock` / `AUTO_MERGE.lock`，2026-12-20 起，删不掉。
-- 利息：本机 `git commit` / `update-ref` 全部失效，只能 `commit-tree` + 直写 ref 绕行。
-- 还债成本：小（重启机器后删）。**Codex 接手前必须先处理**，否则它的提交流程会直接卡死。
+### D15. 工作副本 `.git` 锁文件（已消除）
+- 现状：2026-12-20 曾出现 `index.lock` / `HEAD.lock` / `packed-refs.lock` / `AUTO_MERGE.lock` 四个 0 字节锁；**2026-12-27 复核已全部消失**，`git status` / 切分支 / 普通提交实测可用。
+- 历史教训：当时用 `commit-tree` + 直写 `.git/refs` 绕行，这是危险做法，已从所有交接文档删除，替换成"确认进程 → 重启清锁 → 新建干净克隆"的安全规程（`DEVELOPMENT_GUIDE.md` 3.1）。
+- 还债成本：0（已清）。**仍要记住别再手工改 `.git` 内部文件**。
 
 ### D16. 145 个未跟踪文件长期堆在工作区
 - 现状：`docs/打包日志-*.txt` 等历史日志，`.gitignore` 没覆盖（只覆盖了 `build_test_outside/` 等）。

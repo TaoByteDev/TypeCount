@@ -14,7 +14,7 @@
 | 阶段 | 内容 | 在哪做 | 结论怎么写 |
 | --- | --- | --- | --- |
 | S1 源码检查 | 版本一致性、语法、依赖 | 开发机 | 源码检查 |
-| S2 自动化测试 | 16 套测试 | 开发机 | 自动化测试 |
+| S2 自动化测试 | 25 套测试 | 开发机 | 自动化测试 |
 | S3 构建 | PyInstaller + Inno Setup | 开发机 | 构建 |
 | S4 包完整性校验 | SHA-256、包内容、清单 | 开发机 | 静态检查 |
 | S5 干净机安装 | 全新安装、启动、快捷方式 | **干净 Windows** | 真机安装测试 |
@@ -40,12 +40,14 @@
 
 ## S2 自动化测试
 
-- [ ] `packaging\build.ps1 -DryRun` 能列出 16 套测试（确认关卡清单完整）
-- [ ] 16 套全过：`security_r1` / `security_r2` / `concurrency` / `ui` / `tray` / `state` / `resource` / `message_loop` / `icon` / `preview` / `safety` / `security_fix` / `packaging` / `privacy` / `robustness` / `soak(1min)`
+- [ ] `packaging\build.ps1 -DryRun` 能列出 **25 套**测试（确认关卡清单完整；少于 25 就是有人漏注册）
+- [ ] 25 套全过：`security_r1` / `security_r2` / `concurrency` / `ui` / `tray` / `state` / `resource` / `message_loop` / `icon` / `preview` / `safety` / `security_fix` / `packaging` / `installer_probe` / `privacy` / `robustness` / `i18n` / `key_repeat` / `hook_slow` / `soak_metrics` / `soak_atomic` / `soak_finalize` / `soak_retention` / `soak_exitcode` / `soak(1min)`
+- [ ] `tests\packaging_test.py` 的 `build-dryrun-plans-tests` 报 `suites=25 列出=25 问题=无`（它会逐个核对套件名、查重复、查总数，跟清单不一致就红）
 - [ ] 每套都输出 `RESULT: ALL EXPECTED` 且退出码 0
 - [ ] 没有 `SKIP` 被当成 `PASS`（`privacy_test` 的两条 SKIP 只在未构建时出现，构建后应转成 PASS）
+- [ ] 新增测试文件后跑过 `packaging_test`：`tests\*_test.py` 只要没注册进 `build.ps1` 的 `$suites`，`build-gate-covers-every-test-file` 必红
 
-判定：有失败就停，不许 `-SkipTests` 出包。
+判定：有失败就停，不许 `-SkipTests` 出包。`-DryRun` 只证明"会跑哪些"，**不等于测试通过**。
 
 ## S3 构建
 
@@ -54,7 +56,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File packaging\build.ps1
 ```
 
 - [ ] 日志开头有 `VERSION-CONSISTENT`
-- [ ] 日志有 `TESTS=SUMMARY pass=16 fail=0`
+- [ ] 日志有 `TESTS=SUMMARY pass=25 unverified=0 fail=0`
 - [ ] 日志没有 `TESTS=SKIPPED`
 - [ ] 产物：`dist-installer\TypeCount_Setup.exe` + `.sha256` + `SHA256SUMS.txt`
 - [ ] 旧包被备份到 `dist-installer.prev-<时间戳>\`（不许直接覆盖掉唯一可用的一份）

@@ -30,7 +30,7 @@
 | 隔离机制 | NTFS Deny ACE：`noteboxrun` 对 `C:\TypeCountWork` / `C:\TypeCountSoak` / `C:\TypeCountTest` **拒绝全权限**（实测 `UnauthorizedAccessException`） |
 | 快照 | 「快照 2」是 2026-12-19 改造前状态，可回滚 |
 | ACL 备份 | `C:\Projects\_evidence\acl-typecountwork-20261219-091827.txt` 等，可 `icacls /restore` |
-| 已知口子 | SSH 密码登录没关，密码弱（`20150101`）；内核级未隔离；进程互相可见 |
+| 已知口子 | SSH 密码登录没关，账户口令强度不足（**具体口令不得写入仓库、文档、报告或聊天**，只留在负责人本地手册里）；内核级未隔离；进程互相可见 |
 
 **这套隔离对本项目是加分项**：TypeCount 三个目录对低权限账户是硬拒绝，正好用来放"Codex 干活"的沙箱范围。
 

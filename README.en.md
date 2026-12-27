@@ -121,7 +121,7 @@ Build (needs Python 3.13 + Inno Setup 6 + PyInstaller):
 pwsh -NoProfile -ExecutionPolicy Bypass -File packaging\build.ps1
 ```
 
-Artifacts land in `dist-installer\` with a `.sha256` and `SHA256SUMS.txt`. By default 16 test suites run first and the build stops if any fails.
+Artifacts land in `dist-installer\` with a `.sha256` and `SHA256SUMS.txt`. By default 25 test suites run first and the build stops if any fails.
 
 Tests relevant to i18n:
 

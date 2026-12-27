@@ -124,4 +124,4 @@ TypeCount 使用 **MIT License**，全文见仓库根目录 [LICENSE](LICENSE)�
 pwsh -NoProfile -ExecutionPolicy Bypass -File packaging\build.ps1
 ```
 
-产物在 `dist-installer\`，附 `.sha256` 与 `SHA256SUMS.txt`。默认先跑 16 套测试，任一套失败就停止出包。
+产物在 `dist-installer\`，附 `.sha256` 与 `SHA256SUMS.txt`。默认先跑 25 套测试，任一套失败就停止出包。

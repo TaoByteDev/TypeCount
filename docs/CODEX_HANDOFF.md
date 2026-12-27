@@ -198,7 +198,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File packaging\verify.ps1          # �
 
 | 坑 | 真相 |
 | --- | --- |
-| 本机 `.git` 里有 4 个 0 字节僵尸锁 | `index.lock` / `HEAD.lock` / `packed-refs.lock` / `AUTO_MERGE.lock`，`git commit` 会失败。**Codex 接手前先把这四个删掉**（重启机器后一般就能删）。删不掉就用 `commit-tree` + 直写 ref 绕行，做法见 `CODEX_MIGRATION_REPORT.md` |
+| `.git` 里可能出现锁文件 | 遇到 `cannot lock ref` / `index.lock` 时**不要直接改 `.git` 内部文件**。先确认没有 Git 进程在跑，再重启机器清锁；还是不行就新建干净克隆继续干，原工作区交给负责人。完整规程见 `DEVELOPMENT_GUIDE.md` 第 3.1 节 |
 | `build.ps1` / `verify.ps1` 必须 UTF-8 with BOM | Windows PowerShell 5.1 无 BOM 会按 GBK 读，中文注释直接炸；`installer.iss` 是 UTF-8 BOM + LF，ISCC 能编，改成 CRLF 也能编但别乱动 |
 | 改版本号会让 6 条测试变红 | 三处版本文件同步改就好 |
 | 长跑测试动辄几小时 | `soak_test.py` 等是长跑框架，不是日常回归，别随手跑 |

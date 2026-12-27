@@ -15,6 +15,7 @@
 所以运行部分不能省。
 """
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,75 @@ VERIFY = os.path.join(PKG, "verify.ps1")
 EXEC = os.path.join(PKG, "lib", "Exec.ps1")
 
 RESULTS = []
+
+# ---------------------------------------------------------------- 关卡权威清单
+# build.ps1 里 $suites 的权威副本（2026-12-27 审查：22 套 → 25 套）。
+# 加/删套件时三处必须同步：这里、packaging/build.ps1 的 $suites、docs/RELEASE_CHECKLIST.md。
+# 顺序跟 build.ps1 保持一致，方便人眼对。
+EXPECTED_SUITES = {
+    "security_r1_test": "tests/security_r1_test.py",
+    "security_r2_test": "tests/security_r2_test.py",
+    "concurrency_test": "tests/concurrency_test.py",
+    "ui_test": "tests/ui_test.py",
+    "tray_test": "tests/tray_test.py",
+    "state_test": "tests/state_test.py",
+    "resource_test": "tests/resource_test.py",
+    "message_loop_test": "tests/message_loop_test.py",
+    "icon_test": "tests/icon_test.py",
+    "preview_test": "tests/preview_test.py",
+    "safety_test": "tests/safety_test.py",
+    "security_fix_test": "tests/security_fix_test.py",
+    "packaging_test": "tests/packaging_test.py",
+    "installer_probe_test": "tests/installer_probe_test.py",
+    "privacy_test": "tests/privacy_test.py",
+    "robustness_test": "tests/robustness_test.py",
+    "i18n_test": "tests/i18n_test.py",
+    "key_repeat_test": "tests/key_repeat_test.py",
+    "hook_slow_test": "tests/hook_slow_test.py",
+    "soak_metrics_test": "tests/soak_metrics_test.py",
+    "soak_atomic_test": "tests/soak_atomic_test.py",
+    "soak_finalize_test": "tests/soak_finalize_test.py",
+    "soak_retention_test": "tests/soak_retention_test.py",
+    "soak_exitcode_test": "tests/soak_r2/test_exitcode_runtime.py",
+    "soak_test": "tests/soak_test.py",
+}
+
+# 顶层 tests/*_test.py 里故意不进打包门槛的，必须写清理由。
+# 目前一个都没有：进了 tests/ 的 *_test.py 就默认必须进门槛。
+GATE_EXEMPT = {}
+
+
+def parse_would_run(out):
+    """从 -DryRun 输出里扒出（声明套数, 实际列出的套件名）。"""
+    declared = None
+    names = []
+    for line in out.splitlines():
+        m = re.search(r"TESTS=WOULD_RUN suites=(\d+)", line)
+        if m:
+            declared = int(m.group(1))
+        m2 = re.search(r"would run (\S+)\s*$", line)
+        if m2:
+            names.append(m2.group(1))
+    return declared, names
+
+
+def suite_problems(declared, names, expected):
+    """dry-run 输出跟权威清单对不上就返回问题列表；空列表=通过。"""
+    problems = []
+    if declared is None:
+        problems.append("没有 TESTS=WOULD_RUN suites=N 行")
+    elif declared != len(names):
+        problems.append("数量对不上：声明 %d 套，实际列出 %d 套" % (declared, len(names)))
+    dup = sorted({n for n in names if names.count(n) > 1})
+    if dup:
+        problems.append("重复的套件：%s" % ", ".join(dup))
+    missing = [n for n in expected if n not in names]
+    if missing:
+        problems.append("清单里有但没列出来：%s" % ", ".join(missing))
+    extra = [n for n in names if n not in expected]
+    if extra:
+        problems.append("列出来了但清单里没有（清单要同步）：%s" % ", ".join(extra))
+    return problems
 
 
 def check(name, cond, detail=""):
@@ -160,9 +230,56 @@ def case_build_dryrun():
                        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                        timeout=120)
     out = p.stdout.decode("utf-8", "ignore")
-    ok = ("TESTS=WOULD_RUN" in out) and ("suites=" in out) and p.returncode == 0
-    check("build-dryrun-plans-tests", ok,
-          "rc=%d 含计划=%s" % (p.returncode, "TESTS=WOULD_RUN" in out))
+    declared, names = parse_would_run(out)
+    problems = suite_problems(declared, names, EXPECTED_SUITES)
+    check("build-dryrun-plans-tests",
+          (p.returncode == 0) and ("TESTS=WOULD_RUN" in out) and not problems,
+          "rc=%d suites=%s 列出=%d 问题=%s"
+          % (p.returncode, declared, len(names), problems or "无"))
+
+
+def case_build_gate_covers_every_test_file():
+    """tests/*_test.py 里每一个都必须进 build.ps1 门槛，否则红。
+
+    这条是给「后来加了新测试但忘了注册」兜底的：加文件不注册，这里必红。
+    """
+    on_disk = sorted(f[:-3] for f in os.listdir(os.path.join(ROOT, "tests"))
+                     if f.endswith("_test.py"))
+    unregistered = [n for n in on_disk
+                    if n not in EXPECTED_SUITES and n not in GATE_EXEMPT]
+    missing_file = [n for n, rel in EXPECTED_SUITES.items()
+                    if not os.path.exists(os.path.join(ROOT, rel.replace("/", os.sep)))]
+    check("build-gate-covers-every-test-file", not unregistered,
+          "没注册=%s" % (unregistered or "无"))
+    check("build-gate-suites-exist", not missing_file,
+          "清单里路径不存在=%s" % (missing_file or "无"))
+
+
+def case_build_dryrun_gate_is_sensitive():
+    """证明核对逻辑不是摆设：喂假输出，漏一套 / 多一套 / 重复都要被抓住。"""
+    base = ["TESTS=WOULD_RUN suites=%d" % len(EXPECTED_SUITES)]
+    base += ["[22:00:00]   would run " + n for n in EXPECTED_SUITES]
+
+    dropped = [x for x in base if "would run i18n_test" not in x]
+    dropped[0] = "TESTS=WOULD_RUN suites=%d" % (len(EXPECTED_SUITES) - 1)
+    probs_drop = suite_problems(*parse_would_run("\n".join(dropped)),
+                                EXPECTED_SUITES)
+
+    dup = base + ["[22:00:00]   would run i18n_test"]
+    dup[0] = "TESTS=WOULD_RUN suites=%d" % (len(EXPECTED_SUITES) + 1)
+    probs_dup = suite_problems(*parse_would_run("\n".join(dup)), EXPECTED_SUITES)
+
+    count_off = list(base)
+    count_off[0] = "TESTS=WOULD_RUN suites=%d" % (len(EXPECTED_SUITES) + 3)
+    probs_count = suite_problems(*parse_would_run("\n".join(count_off)),
+                                EXPECTED_SUITES)
+
+    check("build-dryrun-detects-dropped-suite",
+          any("i18n_test" in x for x in probs_drop), "问题=%s" % (probs_drop or "无"))
+    check("build-dryrun-detects-duplicate-suite",
+          any("重复" in x for x in probs_dup), "问题=%s" % (probs_dup or "无"))
+    check("build-dryrun-detects-count-mismatch",
+          any("数量" in x for x in probs_count), "问题=%s" % (probs_count or "无"))
 
 
 def case_build_dryrun_skip():
@@ -510,6 +627,8 @@ def main():
     case_runtime_tree_kill()
     case_build_dryrun()
     case_build_dryrun_skip()
+    case_build_gate_covers_every_test_file()
+    case_build_dryrun_gate_is_sensitive()
     case_verify_args_not_pre_quoted()
     case_quote_arg_keeps_dir_form()
     case_soak_dir_isolated()

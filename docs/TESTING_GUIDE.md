@@ -25,6 +25,10 @@ py -3.13 tests\i18n_test.py
 
 ⚠️ **必须分批跑**。一条 PowerShell 命令里串跑十几个文件，会以 `0xC00000FD`（栈溢出）崩在 `tray_test`。单跑没问题。
 
+**加测试文件时三处必须同步**：`packaging/build.ps1` 的 `$suites`、`tests/packaging_test.py` 顶部的 `EXPECTED_SUITES`、`docs/RELEASE_CHECKLIST.md` 的 S2 清单。漏一处门槛就红。
+
+**打包门槛是 25 套**（`packaging/build.ps1` 的 `$suites`，2026-12-27 从 22 套补齐 `i18n` / `key_repeat` / `hook_slow`）。`tests/packaging_test.py` 里有三条硬校验：`build-dryrun-plans-tests` 用 `-DryRun` 实测列出套件名并逐条核对；`build-gate-covers-every-test-file` 要求 `tests/*_test.py` 全部注册（漏一个就红）；`build-dryrun-detects-*` 三条证明核对逻辑本身不会瞎通过。加测试文件时不改 `$suites` 会直接被门槛打回。
+
 ## 三、全套清单（2026-12-27 实跑结果）
 
 | 文件 | 条数 | 覆盖什么 | 类型 |

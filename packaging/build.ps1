@@ -250,6 +250,10 @@ $suites = @(
     @{ Name = "installer_probe_test"; Args = @("tests\installer_probe_test.py") },
     @{ Name = "privacy_test"; Args = @("tests\privacy_test.py") },
     @{ Name = "robustness_test"; Args = @("tests\robustness_test.py") },
+    # 补齐门槛（2026-12-27 审查）：之前这三套只在 TESTING_GUIDE 里列着，没进打包关卡
+    @{ Name = "i18n_test"; Args = @("tests\i18n_test.py") },
+    @{ Name = "key_repeat_test"; Args = @("tests\key_repeat_test.py") },
+    @{ Name = "hook_slow_test"; Args = @("tests\hook_slow_test.py") },
     # R4：长跑指标口径的离线回归（秒级，不装钩子、不碰真实数据目录）
     @{ Name = "soak_metrics_test"; Args = @("tests\soak_metrics_test.py") },
     # R4.1：原子写故障注入 + 收尾编排（同样是秒级离线）
